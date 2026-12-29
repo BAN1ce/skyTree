@@ -1,9 +1,12 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"time"
 
+	"github.com/BAN1ce/skyTree/config"
 	"github.com/BAN1ce/skyTree/logger"
 )
 
@@ -27,7 +30,9 @@ func (a *App) Start() error {
 	}
 
 	if err := appRuntime.Runner.Start(); err != nil {
-		closeErr := a.Close()
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), a.shutdownGrace())
+		closeErr := a.Close(closeCtx)
+		closeCancel()
 		if closeErr != nil {
 			return errors.Join(err, closeErr)
 		}
@@ -35,6 +40,9 @@ func (a *App) Start() error {
 	}
 	if appRuntime.HealthChecker != nil {
 		appRuntime.HealthChecker.Start()
+	}
+	if appRuntime.ProbeState != nil {
+		appRuntime.ProbeState.MarkStarted()
 	}
 	return nil
 }
@@ -52,7 +60,7 @@ func (a *App) RunErrors() <-chan error {
 }
 
 // Close 按应用生命周期顺序停止健康检查、组件 runner 和底层资源。
-func (a *App) Close() error {
+func (a *App) Close(ctx context.Context) error {
 	a.mux.Lock()
 	if a.closed {
 		a.mux.Unlock()
@@ -67,18 +75,24 @@ func (a *App) Close() error {
 	a.closed = true
 	a.mux.Unlock()
 
-	if cancel != nil {
-		cancel()
-	}
-
 	var closeErr error
 	if appRuntime != nil {
+		if appRuntime.ProbeState != nil {
+			appRuntime.ProbeState.MarkStopped()
+		}
 		if appRuntime.HealthChecker != nil {
 			appRuntime.HealthChecker.Stop()
 		}
+		// Flush session state (Broker.Close) before cancelling App.ctx. The
+		// lifecycle context parents Raft writes used to persist offline state.
 		if appRuntime.Runner != nil {
-			closeErr = errors.Join(closeErr, appRuntime.Runner.Close())
+			closeErr = errors.Join(closeErr, appRuntime.Runner.Close(ctx))
 		}
+	}
+	if cancel != nil {
+		cancel()
+	}
+	if appRuntime != nil {
 		closeErr = errors.Join(closeErr, appRuntime.CloseResources())
 	}
 
@@ -89,4 +103,24 @@ func (a *App) Close() error {
 
 	logger.Logger.Info().Msg("all closes executed")
 	return nil
+}
+
+func (a *App) shutdownGrace() time.Duration {
+	a.mux.Lock()
+	defer a.mux.Unlock()
+	return a.shutdownCfg.GraceTimeout
+}
+
+// Started reports whether App.Start completed successfully.
+func (a *App) Started() bool {
+	a.mux.Lock()
+	defer a.mux.Unlock()
+	return a.started && !a.closed
+}
+
+// ShutdownConfig returns the configured shutdown budgets.
+func (a *App) ShutdownConfig() config.Shutdown {
+	a.mux.Lock()
+	defer a.mux.Unlock()
+	return a.shutdownCfg
 }

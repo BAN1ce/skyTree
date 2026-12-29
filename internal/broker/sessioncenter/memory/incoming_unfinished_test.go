@@ -34,7 +34,7 @@ func TestUpsertAndRemoveIncomingUnfinishedPreservesSessionState(t *testing.T) {
 		IsOutgoing: true,
 	}
 
-	if _, err := core.OpenSessionForConnect(ctx, &proto_session.OpenSessionForConnectRequest{
+	if _, err := core.openSessionForTest(ctx, &proto_session.OpenSessionForConnectRequest{
 		ClientID:              clientID,
 		WillMessage:           will,
 		SessionExpiryInterval: 60,
@@ -42,7 +42,7 @@ func TestUpsertAndRemoveIncomingUnfinishedPreservesSessionState(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("open session: %v", err)
 	}
-	if _, err := core.TakeOverSessionOwner(ctx, &proto_session.TakeOverSessionOwnerRequest{
+	if _, err := core.takeOverSessionOwnerForTest(ctx, &proto_session.TakeOverSessionOwnerRequest{
 		Owner: &proto_session.SessionOwner{
 			ClientID:   clientID,
 			NodeID:     1,

@@ -61,7 +61,7 @@ MQTT 协议规定:同一个 `ClientID` 在同一时刻只能有一个活跃会�
 `OwnerToken` 是一个**所有权令牌**,本质上是分布式系统里的 **fencing token(防护令牌)**。
 
 - 每次有新连接要接管会话时,连接处理层会生成一个全新的 token(实现上是 `uuid.NewString()`,见 `client/client_handler_connect.go`)。
-- 这个 token 通过 `AcquireSession` 写入会话所有者记录(`SessionOwner.OwnerToken`),同时镜像写入订阅中心(`SetClientOwnerToken`),让会话和订阅共用同一个令牌。
+- 这个 token 通过 `AcquireSession` 写入会话所有者记录(`SessionOwner.OwnerToken`),并随 durable transition 应用到订阅中心,让会话和订阅共用同一个令牌。
 - 此后,这个 owner 发起的**所有写操作**都必须带上自己的 token:`SaveOfflineState`、`Subscribe`、`DeleteClientSubscriptions`、`RoutePublish` 等。
 - 底层在执行写操作前会校验 token 是否与「当前记录在册的 owner token」一致。一旦有更新的连接接管了会话,旧 token 立刻失效,旧 owner 的写请求会被拒绝。
 
@@ -89,18 +89,19 @@ AcquireSession(req)
   │
   ├─ 1. validateAcquireSessionRequest(req)          // 校验 ClientID / OwnerToken / BrokerNodeID / NowUnixNano
   │
-  ├─ 2. OpenSessionForConnect(...)                  // 打开或恢复持久化会话状态
+  ├─ 2. AcquireSessionStateForConnect(...)          // 原子打开/替换 session、接管 owner
   │
-  ├─ 3. if CleanStart:
-  │        ReplaceSessionStateOnCleanStart(...)     // Clean Start:丢弃旧会话状态
+  ├─ 3. if Transition != nil:
+  │        ApplyClientStateTransition(...)          // best-effort 通知订阅中心更新 epoch/token fence
   │
-  ├─ 4. TakeOverSessionOwner(Owner{NodeID, OwnerToken, Online:true})
-  │        └─ 返回旧 owner(若存在,可能在别的节点)
-  │
-  └─ 5. SetClientOwnerToken(...)                    // 把 owner token 镜像到订阅中心
-       │
-       └─ 返回 AcquireSessionResponse{ OpenSession, Takeover }
+  └─ 4. 返回 AcquireSessionResponse{ OpenSession, Takeover }
+       └─ 只要 session center acquire 成功,本次 CONNECT 已取得 owner,可继续发 CONNACK
 ```
+
+降级一致模型中,`Transition` 不再是 CONNECT 门禁,而是派生存储通知。订阅中心或 delivery
+清理失败时,CONNECT 不会失败；后续 SUBSCRIBE/UNSUBSCRIBE、delivery restore/commit 依赖
+`StateEpoch + OwnerToken` fencing 防止旧连接或旧 epoch 污染当前 session。后台 reconcile
+负责尽力清理旧 epoch 残留。
 
 调用方(`client/client_handler_connect.go`)拿到响应后还会做两件收尾工作:
 
@@ -154,10 +155,41 @@ type InProcessDependencies struct {
 
 ---
 
-## 6. 小结:解决了什么问题
+## 6. 未持有所有权的连接关闭行为
+
+CONNECT 在插件认证失败、增强认证失败或尚未写出成功 CONNACK 时,连接**不会**执行 `AcquireSession`,因此 `ownerToken` 为空且 `connAckAccepted=false`。
+
+这类连接关闭时:
+
+- **允许**:关闭 socket、取消 client context、注销 delivery listener、按 owner token 清理 keepalive。
+- **禁止**:`SaveOfflineState`、`DeleteClientSubscriptions`、session 过期清理、遗嘱发布等任何会修改 session/subcenter 共享状态的操作。
+
+实现入口:`client.hasSessionOwnership()`(`connAckAccepted && ownerToken != ""`),在 `client.close()` 中守卫 session 相关清理。
+
+持有所有权但已被新连接接管的旧连接,在 `sessionExpiryInterval==0` 的同步过期清理前还会调用 `shouldExpireClosedClient`:仅当 session owner 仍离线且 token 匹配时才删除订阅/投递状态/会话;若 session owner 记录缺失但本地 manager 已有同 `client_id` 的新 TCP 连接,也跳过清理。
+
+下行 wake 路径(`resolveOnlineOwnerNodes`)对**本地 manager 中仍在线**的 client 始终发 `KindWake`,避免 session owner 元数据在 TA 快速 connect/disconnect 竞态下短暂不一致导致 runner 等到 `WakeMaxWait`(默认 3m) 才 probe。
+
+CONNACK 写出前,除 CONNECT / AUTH(增强认证中) / DISCONNECT 外,其它客户端报文一律拒绝(`session is not established`)。
+
+---
+
+## 7. SubCenter `DeleteClient` 与 `ForceDeleteClient`(破坏性变更)
+
+| API | 语义 |
+|-----|------|
+| `DeleteClient` | **必须**提供匹配的 `OwnerToken`;空 token 返回错误,不再表示强制删除。 |
+| `ForceDeleteClient` | broker 管理面在确认 session 已过期后,无 fencing 地清除 trie 订阅并删除 `clientOwnerTokens` 条目。 |
+
+broker 过期 session 清扫(`broker_session_cleanup`)使用 `ForceDeleteClient`,不再向 `DeleteClient` 传空 token。
+
+---
+
+## 8. 小结:解决了什么问题
 
 1. **解耦与可替换**:把会话/订阅/路由的底层调用收敛到一个稳定接口后面,broker 主流程不再依赖具体实现,可在进程内实现与未来的远程实现之间无缝切换。
 2. **集群下的会话单一所有权**:通过 `BrokerNodeID` 实现「找到并关闭跨节点的旧 owner」,满足 MQTT「同一 ClientID 只能有一个活跃会话」的要求。
 3. **防止过期 owner 破坏状态**:通过 `OwnerToken`(fencing token)让被接管的旧 owner 的迟到写请求一律失效,避免脑裂导致的状态污染。
 4. **横切校验统一**:所有写操作走同一套 owner 校验逻辑,不重复、不易漏。
 5. **可测试性**:时间外部注入、依赖显式校验、接口可被 fake 替换。
+6. **认证失败连接不污染订阅 trie**:未获取 owner 的连接关闭时不会触发 session 过期清理,避免与随后成功重连的 SUBSCRIBE 产生竞态并清空路由表。

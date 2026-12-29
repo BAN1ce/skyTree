@@ -71,6 +71,8 @@ func (i *InnerHandler) advanceAckedOutgoingInflight(ctx context.Context) {
 	if len(entries) == 0 {
 		return
 	}
+	// ACK 可以乱序到达，但 cursor 只能按 task 顺序推进连续已 ACK 前缀；
+	// 这样后面的 ACK 不能越过前面未确认的消息，避免持久游标跳过未完成 task。
 	// Only entries that were actually persisted to the session store (i.e. restored
 	// from a previous session) need a RemoveOutgoingUnfinished raft write on ack.
 	// Entries sent and acked within this online session were never persisted, so
@@ -85,12 +87,22 @@ func (i *InnerHandler) advanceAckedOutgoingInflight(ctx context.Context) {
 			continue
 		}
 
+		if e.Seq > 0 {
+			if err := c.finishDelivery(ctx, c.component.deliveryCursorStore, e.Seq, e.TaskTS, e.TaskID, e.ShareGroup, e.SharedTaskID); err != nil {
+				logger.Logger.Warn().Err(err).Str("client", c.getID()).Msg("delivery progress pending retry")
+			}
+			if e.PersistedInSession {
+				go c.removeOutgoingUnfinishedFromSession(e.MessageID)
+			}
+			continue
+		}
 		cursorAdvanced := false
 		if c.component != nil && c.component.deliveryCursorStore != nil {
 			if err := c.component.deliveryCursorStore.AdvanceCursor(ctx, brokerstore.DeliveryCursor{
 				UpdatedTS:  time.Now(),
 				ClientID:   c.getID(),
 				Generation: e.Generation,
+				StateEpoch: c.getStateEpoch(),
 				LastTS:     e.TaskTS,
 				LastTaskID: e.TaskID,
 			}); err != nil {
@@ -114,12 +126,7 @@ func (i *InnerHandler) advanceAckedOutgoingInflight(ctx context.Context) {
 	// Count these terminal downlink ACKs toward the periodic outgoing-progress commit so an
 	// unexpected crash only forces a bounded replay (see commitOutgoingProgressToSession).
 	c.recordOutgoingTerminalAcks(len(entries), c.deliveryRuntimeConfig())
-	if c.deliveryWakeCh != nil {
-		select {
-		case c.deliveryWakeCh <- struct{}{}:
-		default:
-		}
-	}
+	c.wakeDeliveryProgress()
 }
 
 // handlePubRec handles PUBREC for a downlink QoS2 PUBLISH.

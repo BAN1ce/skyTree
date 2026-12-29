@@ -62,7 +62,7 @@ func (r *Runner) Start() error {
 		if ready.Err == nil {
 			continue
 		}
-		closeErr := r.Close()
+		closeErr := r.Close(r.ctx)
 		if closeErr != nil {
 			return errors.Join(ready.Err, closeErr)
 		}
@@ -252,8 +252,10 @@ func (r *Runner) RunErrors() <-chan error {
 	return r.runErrCh
 }
 
-// Close 取消 runner context，关闭托管组件，并等待组件 goroutine 退出。
-func (r *Runner) Close() error {
+// Close 先关闭托管组件，再取消 runner context，并等待组件 goroutine 退出。
+// 组件 Close（例如 Broker 持久化离线 session）必须在 runner ctx 被取消前完成，
+// 否则依赖该 ctx 的 Raft/WAL 写入会立即失败。
+func (r *Runner) Close(ctx context.Context) error {
 	r.mux.Lock()
 	if r.closed {
 		r.mux.Unlock()
@@ -269,11 +271,10 @@ func (r *Runner) Close() error {
 	r.closed = true
 	r.mux.Unlock()
 
+	closeErr := closeComponentsReverse(ctx, components)
 	if cancel != nil {
 		cancel()
 	}
-
-	closeErr := closeComponentsReverse(components)
 	r.wg.Wait()
 
 	closedRunErrCh := ch
@@ -300,14 +301,14 @@ func (r *Runner) Close() error {
 }
 
 // closeComponentsReverse 按注册顺序反向关闭组件并聚合错误。
-func closeComponentsReverse(components []ManagedComponent) error {
+func closeComponentsReverse(ctx context.Context, components []ManagedComponent) error {
 	var err error
 	for i := len(components) - 1; i >= 0; i-- {
 		component := components[i].Component
 		if component == nil {
 			continue
 		}
-		if closeErr := component.Close(); closeErr != nil {
+		if closeErr := component.Close(ctx); closeErr != nil {
 			err = errors.Join(err, closeErr)
 		}
 	}

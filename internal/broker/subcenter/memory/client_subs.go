@@ -17,6 +17,12 @@ func (t *MemorySubCenter) GetClientSubscriptions(ctx context.Context, req *proto
 	if clientID == "" {
 		return response, nil
 	}
+	t.stateMux.RLock()
+	defer t.stateMux.RUnlock()
+	state := t.clientStates[clientID]
+	if state == nil || !state.active || req.GetStateEpoch() == 0 || state.stateEpoch != req.GetStateEpoch() {
+		return response, nil
+	}
 
 	// 遍历所有分片查找该客户端订阅，返回副本避免调用方修改内部状态。
 	t.shardMux.RLock()

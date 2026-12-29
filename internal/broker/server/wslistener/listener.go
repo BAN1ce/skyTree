@@ -3,9 +3,11 @@ package wslistener
 import (
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"sync"
+	"time"
 
 	"golang.org/x/net/websocket"
 )
@@ -18,14 +20,18 @@ type Listener struct {
 	connCh    chan net.Conn
 	done      chan struct{}
 	closeOnce sync.Once
+	wrap      func(net.Listener) net.Listener
+	timeout   time.Duration
 }
 
-func NewListener(addr *net.TCPAddr, tlsCfg *tls.Config) *Listener {
+func NewListener(addr *net.TCPAddr, tlsCfg *tls.Config, wrap func(net.Listener) net.Listener, establishmentTimeout time.Duration) *Listener {
 	return &Listener{
-		addr:   addr,
-		tlsCfg: tlsCfg,
-		connCh: make(chan net.Conn),
-		done:   make(chan struct{}),
+		addr:    addr,
+		tlsCfg:  tlsCfg,
+		connCh:  make(chan net.Conn),
+		done:    make(chan struct{}),
+		wrap:    wrap,
+		timeout: establishmentTimeout,
 	}
 }
 
@@ -46,23 +52,34 @@ func (l *Listener) Close() error {
 	l.closeOnce.Do(func() {
 		close(l.done)
 		if l.server != nil {
-			err = errors.Join(err, l.server.Close())
+			if closeErr := l.server.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				err = errors.Join(err, closeErr)
+			}
 		}
 		if l.listener != nil {
-			err = errors.Join(err, l.listener.Close())
+			if closeErr := l.listener.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				err = errors.Join(err, closeErr)
+			}
 		}
 	})
 	return err
 }
 
 func (l *Listener) Listen() error {
+	if l.wrap == nil {
+		return fmt.Errorf("connection wrapper is required")
+	}
+	if l.timeout <= 0 {
+		return fmt.Errorf("connection establishment timeout must be positive")
+	}
 	base, err := net.ListenTCP("tcp", l.addr)
 	if err != nil {
 		return err
 	}
 	l.listener = base
+	l.listener = l.wrap(l.listener)
 	if l.tlsCfg != nil {
-		l.listener = tls.NewListener(base, l.tlsCfg)
+		l.listener = tls.NewListener(l.listener, l.tlsCfg)
 	}
 
 	mux := http.NewServeMux()
@@ -77,6 +94,9 @@ func (l *Listener) Listen() error {
 			return errors.New("websocket mqtt subprotocol required")
 		},
 		Handler: func(conn *websocket.Conn) {
+			if err := conn.SetDeadline(time.Time{}); err != nil {
+				return
+			}
 			wrapped := &connWithDone{
 				Conn: conn,
 				done: make(chan struct{}),
@@ -98,7 +118,13 @@ func (l *Listener) Listen() error {
 	mux.Handle("/mqtt", wsServer)
 	mux.Handle("/", wsServer)
 
-	l.server = &http.Server{Handler: mux}
+	l.server = &http.Server{
+		Handler:           mux,
+		ReadTimeout:       l.timeout,
+		ReadHeaderTimeout: l.timeout,
+		WriteTimeout:      l.timeout,
+		IdleTimeout:       l.timeout,
+	}
 	go func() {
 		err := l.server.Serve(l.listener)
 		if err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {

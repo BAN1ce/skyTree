@@ -12,17 +12,21 @@ import (
 
 // App 表示 skyTree 进程内的应用实例，只暴露启动、关闭和运行错误读取能力。
 type App struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	runtime *bootstrap.AppRuntime
-	mux     sync.Mutex
-	started bool
-	closed  bool
+	ctx          context.Context
+	cancel       context.CancelFunc
+	runtime      *bootstrap.AppRuntime
+	shutdownCfg  config.Shutdown
+	mux          sync.Mutex
+	started      bool
+	closed       bool
 }
 
 // NewApp 根据配置构建应用运行时，并完成日志、插件和启动依赖初始化。
 func NewApp(parent context.Context, cfg config.AppConfig, opts ...Option) (app *App, err error) {
-	appConfig := defaultConfig(cfg)
+	appConfig, err := defaultConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
 	for _, opt := range opts {
 		opt(appConfig)
 	}
@@ -47,15 +51,17 @@ func NewApp(parent context.Context, cfg config.AppConfig, opts ...Option) (app *
 		Plugins:              appConfig.Plugins,
 		EventDriverBinder:    bootstrap.EventDriverBinder(appConfig.EventDriverBinder),
 		CriticalStartupGrace: appConfig.CriticalStartupGrace,
+		ClientManagerReady:   appConfig.ClientManagerReady,
 	})
 	if err != nil {
 		return nil, err
 	}
 
 	app = &App{
-		ctx:     ctx,
-		cancel:  cancel,
-		runtime: appRuntime,
+		ctx:         ctx,
+		cancel:      cancel,
+		runtime:     appRuntime,
+		shutdownCfg: config.ShutdownWithDefaults(cfg.Server.Shutdown),
 	}
 
 	logger.Logger.Info().

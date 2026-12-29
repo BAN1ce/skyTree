@@ -10,12 +10,25 @@ import (
 type Option func(*serverOptions) error
 
 type serverOptions struct {
-	tlsConfig   *tls.Config
-	tlsReloader *tlsReloader
+	tlsConfig          *tls.Config
+	tlsReloader        *tlsReloader
+	closeListenerWait  time.Duration
 }
 
 func defaultServerOptions() *serverOptions {
-	return &serverOptions{}
+	return &serverOptions{
+		closeListenerWait: 10 * time.Second,
+	}
+}
+
+// WithCloseListenerWait sets the maximum time to wait for accept loops to exit.
+func WithCloseListenerWait(wait time.Duration) Option {
+	return func(o *serverOptions) error {
+		if wait > 0 {
+			o.closeListenerWait = wait
+		}
+		return nil
+	}
 }
 
 // WithTLSFiles enables server-side TLS for tls:// listeners by loading cert/key from disk.

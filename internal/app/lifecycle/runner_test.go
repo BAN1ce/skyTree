@@ -16,7 +16,7 @@ import (
 type testComponent struct {
 	name    string
 	startFn func(ctx context.Context) error
-	closeFn func() error
+	closeFn func(context.Context) error
 }
 
 // Start 执行测试注入的启动逻辑。
@@ -30,9 +30,9 @@ func (c testComponent) Name() string {
 }
 
 // Close 执行测试注入的关闭逻辑。
-func (c testComponent) Close() error {
+func (c testComponent) Close(ctx context.Context) error {
 	if c.closeFn != nil {
-		return c.closeFn()
+		return c.closeFn(ctx)
 	}
 	return nil
 }
@@ -77,7 +77,7 @@ func TestRunnerStartWaitsForCriticalReadinessWindow(t *testing.T) {
 		t.Fatalf("start returned before readiness window: %v", elapsed)
 	}
 
-	if err := runner.Close(); err != nil {
+	if err := runner.Close(context.Background()); err != nil {
 		t.Fatalf("close failed: %v", err)
 	}
 }
@@ -155,7 +155,7 @@ func TestRunnerRunErrorsReportsBackgroundComponentError(t *testing.T) {
 		t.Fatal("timed out waiting for background error")
 	}
 
-	if err := runner.Close(); err != nil {
+	if err := runner.Close(context.Background()); err != nil {
 		t.Fatalf("close failed: %v", err)
 	}
 }
@@ -168,10 +168,10 @@ func TestRunnerCloseIsIdempotent(t *testing.T) {
 	defer cancel()
 	runner := NewRunner(ctx, nil)
 
-	if err := runner.Close(); err != nil {
+	if err := runner.Close(context.Background()); err != nil {
 		t.Fatalf("first close failed: %v", err)
 	}
-	if err := runner.Close(); err != nil {
+	if err := runner.Close(context.Background()); err != nil {
 		t.Fatalf("second close failed: %v", err)
 	}
 }
@@ -188,7 +188,7 @@ func TestRunnerCloseComponentsInReverse(t *testing.T) {
 			Component: testComponent{
 				name:    "first",
 				startFn: func(context.Context) error { return nil },
-				closeFn: func() error {
+				closeFn: func(context.Context) error {
 					closed = append(closed, "first")
 					return nil
 				},
@@ -199,7 +199,7 @@ func TestRunnerCloseComponentsInReverse(t *testing.T) {
 			Component: testComponent{
 				name:    "second",
 				startFn: func(context.Context) error { return nil },
-				closeFn: func() error {
+				closeFn: func(context.Context) error {
 					closed = append(closed, "second")
 					return nil
 				},
@@ -208,10 +208,58 @@ func TestRunnerCloseComponentsInReverse(t *testing.T) {
 		},
 	})
 
-	if err := runner.Close(); err != nil {
+	if err := runner.Close(context.Background()); err != nil {
 		t.Fatalf("close failed: %v", err)
 	}
 	if got, want := strings.Join(closed, ","), "second,first"; got != want {
 		t.Fatalf("unexpected close order: got %q want %q", got, want)
+	}
+}
+
+// TestRunnerCloseDoesNotCancelContextBeforeComponentsClose 验证组件 Close
+// 时 runner 的运行 context 仍然可用，以便完成 session 持久化。
+func TestRunnerCloseDoesNotCancelContextBeforeComponentsClose(t *testing.T) {
+	ensureTestLogger()
+
+	var startCtx context.Context
+	started := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runner := NewRunner(ctx, []ManagedComponent{
+		{
+			Component: testComponent{
+				name: "blocking-broker",
+				startFn: func(ctx context.Context) error {
+					startCtx = ctx
+					close(started)
+					<-ctx.Done()
+					return ctx.Err()
+				},
+				closeFn: func(context.Context) error {
+					select {
+					case <-started:
+					case <-time.After(time.Second):
+						t.Fatal("component did not start")
+					}
+					if startCtx == nil || startCtx.Err() != nil {
+						t.Fatalf("runner context already cancelled during Close: %v", startCtx.Err())
+					}
+					return nil
+				},
+			},
+			Critical:     true,
+			StartMode:    StartModeBlocking,
+			StartupGrace: 20 * time.Millisecond,
+		},
+	})
+
+	if err := runner.Start(); err != nil {
+		t.Fatalf("start failed: %v", err)
+	}
+	if err := runner.Close(context.Background()); err != nil {
+		t.Fatalf("close failed: %v", err)
+	}
+	if startCtx.Err() == nil {
+		t.Fatal("expected runner context to be cancelled after Close returned")
 	}
 }

@@ -38,10 +38,17 @@ type SubClient interface {
 }
 
 type Center interface {
+	// ApplyClientStateTransition 幂等应用 Session Center 产生的 client 生命周期 transition。
+	ApplyClientStateTransition(
+		ctx context.Context,
+		req *proto.ApplyClientStateTransitionRequest,
+	) (*proto.ApplyClientStateTransitionResponse, error)
 	CreateSub(ctx context.Context, option *proto.SubRequest) (*proto.SubResponse, error)
 	DeleteSub(ctx context.Context, option *proto.UnSubRequest) (*proto.UnSubResponse, error)
 	GetAllMatchTopics(ctx context.Context, req *proto.GetAllMatchTopicsRequest) (*proto.GetAllMatchTopicsResponse, error)
 	GetAllMatchTopicsForWildTopic(ctx context.Context, req *proto.GetAllMatchTopicsForWildTopicRequest) (*proto.GetAllMatchTopicsForWildTopicResponse, error)
+	// DeleteClient deletes subscriptions for a client when OwnerToken matches the stored owner.
+	// Empty OwnerToken is rejected unless Force is set on the request (admin paths only).
 	DeleteClient(ctx context.Context, req *proto.DeleteClientRequest) (*proto.DeleteClientResponse, error)
 	DeleteTopic(ctx context.Context, req *proto.DeleteTopicRequest) (*proto.DeleteTopicResponse, error)
 	GetAllMatchClient(ctx context.Context, req *proto.GetAllSubTopicClientRequest) (*proto.GetAllSubTopicClientResponse, error)
@@ -49,8 +56,6 @@ type Center interface {
 	// Required for the client-centric delivery pipeline.
 	GetAllMatchClientV2(ctx context.Context, req *proto.GetAllMatchClientV2Request) (*proto.GetAllMatchClientV2Response, error)
 	GetSubTree(ctx context.Context, req *proto.GetSubTreeRequest) (*proto.GetSubTreeResponse, error)
-	// SetClientOwnerToken establishes the fencing token for a client, used to fence later operations.
-	SetClientOwnerToken(ctx context.Context, req *proto.SetClientOwnerTokenRequest) (*proto.SetClientOwnerTokenResponse, error)
 	// GetClientSubscriptions gets all subscriptions for a client
 	GetClientSubscriptions(ctx context.Context, req *proto.GetClientSubscriptionsRequest) (*proto.GetClientSubscriptionsResponse, error)
 	// GetShareGroupMembers gets all members of a shared subscription group.
@@ -58,7 +63,13 @@ type Center interface {
 	GetShareGroupMembers(ctx context.Context, req *proto.GetShareGroupMembersRequest) (*proto.GetShareGroupMembersResponse, error)
 }
 
-func NewProtoSubRequest(subOptions *packets.Subscribe, clientID string, ownerToken string) *proto.SubRequest {
+// NewProtoSubRequest 把 MQTT SUBSCRIBE 转为同时携带 OwnerToken 与 StateEpoch 的状态机请求。
+func NewProtoSubRequest(
+	subOptions *packets.Subscribe,
+	clientID string,
+	ownerToken string,
+	stateEpoch uint64,
+) *proto.SubRequest {
 	req := &proto.SubRequest{
 		Topics: []*proto.SubOption{},
 	}
@@ -82,6 +93,7 @@ func NewProtoSubRequest(subOptions *packets.Subscribe, clientID string, ownerTok
 	}
 	req.ClientID = clientID
 	req.OwnerToken = ownerToken
+	req.StateEpoch = stateEpoch
 	return req
 }
 

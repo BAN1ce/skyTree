@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/BAN1ce/skyTree/internal/broker/subcenter/memory"
+	"github.com/BAN1ce/skyTree/logger"
 	proto2 "github.com/BAN1ce/skyTree/proto/proto_topic"
 	dbsm "github.com/lni/dragonboat/v3/statemachine"
 	"google.golang.org/protobuf/proto"
@@ -28,6 +29,11 @@ func NewStateMachine() *StateMachine {
 	}
 }
 
+// NewLocalStateMachine 让单机临时订阅与持久命令共用同一棵匹配树。
+func NewLocalStateMachine(center *memory.MemorySubCenter) *StateMachine {
+	return &StateMachine{center: center}
+}
+
 func (t *StateMachine) ValidateUpdate(bytes []byte) error {
 	req := new(proto2.UpdateRequest)
 	if err := proto.Unmarshal(bytes, req); err != nil {
@@ -46,9 +52,9 @@ func (t *StateMachine) ValidateUpdate(bytes []byte) error {
 	case proto2.TopicRequestType_DeleteTopic:
 		deleteTopicReq := new(proto2.DeleteTopicRequest)
 		return proto.Unmarshal(req.Data, deleteTopicReq)
-	case proto2.TopicRequestType_SetClientOwnerToken:
-		setReq := new(proto2.SetClientOwnerTokenRequest)
-		return proto.Unmarshal(req.Data, setReq)
+	case proto2.TopicRequestType_ApplyClientStateTransition:
+		transitionReq := new(proto2.ApplyClientStateTransitionRequest)
+		return proto.Unmarshal(req.Data, transitionReq)
 	default:
 		return fmt.Errorf("unknown request type")
 	}
@@ -82,13 +88,7 @@ func (t *StateMachine) Update(bytes []byte) (dbsm.Result, error) {
 		}
 		subResp, e := t.center.CreateSub(ctx, subReq)
 		err = e
-		if subResp != nil {
-			b, marshalErr := protoMarshal(subResp)
-			if marshalErr != nil {
-				return result, fmt.Errorf("marshal sub response failed: %w", marshalErr)
-			}
-			resp.Data = b
-		}
+		resp.Data = marshalAppliedPayload(subResp, "sub response")
 
 	case proto2.TopicRequestType_UnSub:
 		unSubReq := new(proto2.UnSubRequest)
@@ -97,13 +97,7 @@ func (t *StateMachine) Update(bytes []byte) (dbsm.Result, error) {
 		}
 		unSubResp, e := t.center.DeleteSub(ctx, unSubReq)
 		err = e
-		if unSubResp != nil {
-			b, marshalErr := protoMarshal(unSubResp)
-			if marshalErr != nil {
-				return result, fmt.Errorf("marshal unsub response failed: %w", marshalErr)
-			}
-			resp.Data = b
-		}
+		resp.Data = marshalAppliedPayload(unSubResp, "unsub response")
 
 	case proto2.TopicRequestType_DeleteClient:
 		deleteClientReq := new(proto2.DeleteClientRequest)
@@ -112,55 +106,70 @@ func (t *StateMachine) Update(bytes []byte) (dbsm.Result, error) {
 		}
 		deleteClientResp, e := t.center.DeleteClient(ctx, deleteClientReq)
 		err = e
-		if deleteClientResp != nil {
-			b, marshalErr := protoMarshal(deleteClientResp)
-			if marshalErr != nil {
-				return result, fmt.Errorf("marshal delete client response failed: %w", marshalErr)
-			}
-			resp.Data = b
-		}
+		resp.Data = marshalAppliedPayload(deleteClientResp, "delete client response")
 
 	case proto2.TopicRequestType_DeleteTopic:
 		deleteTopicReq := new(proto2.DeleteTopicRequest)
 		if err := proto.Unmarshal(req.Data, deleteTopicReq); err != nil {
 			return result, err
-
 		}
 		deleteTopicResp, e := t.center.DeleteTopic(ctx, deleteTopicReq)
 		err = e
-		if deleteTopicResp != nil {
-			b, marshalErr := protoMarshal(deleteTopicResp)
-			if marshalErr != nil {
-				return result, fmt.Errorf("marshal delete topic response failed: %w", marshalErr)
-			}
-			resp.Data = b
-		}
+		resp.Data = marshalAppliedPayload(deleteTopicResp, "delete topic response")
 
-	case proto2.TopicRequestType_SetClientOwnerToken:
-		setReq := new(proto2.SetClientOwnerTokenRequest)
-		if err := proto.Unmarshal(req.Data, setReq); err != nil {
+	case proto2.TopicRequestType_ApplyClientStateTransition:
+		transitionReq := new(proto2.ApplyClientStateTransitionRequest)
+		if err := proto.Unmarshal(req.Data, transitionReq); err != nil {
 			return result, err
 		}
-		setResp, e := t.center.SetClientOwnerToken(ctx, setReq)
-		err = e
-		if setResp != nil {
-			b, marshalErr := protoMarshal(setResp)
-			if marshalErr != nil {
-				return result, fmt.Errorf("marshal set owner token response failed: %w", marshalErr)
-			}
-			resp.Data = b
-		}
+		transitionResp, applyErr := t.center.ApplyClientStateTransition(ctx, transitionReq)
+		err = applyErr
+		resp.Data = marshalAppliedPayload(transitionResp, "client state transition response")
 
 	default:
-		return result, fmt.Errorf("unknown request type")
+		// Unknown types must not fail Update. Dragonboat treats a non-nil
+		// IStateMachine.Update error as an unrecoverable replica failure.
+		if logger.Logger != nil {
+			logger.Logger.Error().Str("type", req.Type.String()).Msg("invalid subcenter request type")
+		}
+		return result, nil
+	}
+
+	if err != nil {
+		// Domain failures stay in the response payload when present. They must
+		// not be returned as Update errors after memory may already have changed.
+		if logger.Logger != nil {
+			logger.Logger.Error().Err(err).Msg("subcenter state machine domain error")
+		}
 	}
 
 	b, marshalErr := protoMarshal(resp)
 	if marshalErr != nil {
-		return result, fmt.Errorf("marshal update response failed: %w", marshalErr)
+		// The command has already been applied. Failing Update would panic the replica.
+		if logger.Logger != nil {
+			logger.Logger.Error().Err(marshalErr).Msg("marshal subcenter update response failed")
+		}
+		return result, nil
 	}
 	result.Data = b
-	return result, err
+	return result, nil
+}
+
+// marshalAppliedPayload encodes a response after the memory mutation has already
+// run. Marshal failures are logged and omitted from the Raft result; they must
+// not become IStateMachine.Update errors.
+func marshalAppliedPayload(msg proto.Message, label string) []byte {
+	if msg == nil {
+		return nil
+	}
+	b, err := protoMarshal(msg)
+	if err != nil {
+		if logger.Logger != nil {
+			logger.Logger.Error().Err(err).Str("payload", label).Msg("marshal subcenter applied payload failed")
+		}
+		return nil
+	}
+	return b
 }
 
 // Lookup 处理订阅中心只读查询。

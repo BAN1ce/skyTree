@@ -190,6 +190,79 @@ func TestRequestCloseClientEvictsShutdownConnectionAndRedials(t *testing.T) {
 	}
 }
 
+func TestRequestCloseClientMarksPeerSuspectAndRecoversAfterCooldown(t *testing.T) {
+	failAddr, stopFail := startCloseClientErrorTestServer(t, status.Error(codes.Unavailable, "peer down"))
+	defer stopFail()
+
+	tracker := cluster.NewTrafficTracker()
+	tracker.SuspectRetryAfter = 30 * time.Millisecond
+	tracker.SetNodeState(2, cluster.TrafficStateReady, "configured_member")
+
+	client := NewRaftGRPCClient(1, staticClusterState{nodes: []*cluster.NodeMeta{
+		{Cluster: config.Cluster{LocalNodeID: 2, GRPC: config.GRPC{Endpoint: failAddr}}},
+	}}, config.TLS{Enabled: false}, true)
+	client.SetTrafficStateStore(tracker)
+
+	if err := client.RequestCloseClient(context.Background(), 2, "client-a", "owner-a"); err == nil {
+		t.Fatal("expected first RequestCloseClient to fail")
+	}
+	if got := tracker.NodeTrafficState(2); got != cluster.TrafficStateSuspect {
+		t.Fatalf("after failed RPC, state = %s, want %s", got, cluster.TrafficStateSuspect)
+	}
+	if err := client.RequestCloseClient(context.Background(), 2, "client-a", "owner-a"); status.Code(err) != codes.Unavailable {
+		t.Fatalf("cooldown close error = %v, want Unavailable", err)
+	}
+	if got := tracker.NodeTrafficState(2); got != cluster.TrafficStateSuspect {
+		t.Fatalf("during cooldown, state = %s, want %s", got, cluster.TrafficStateSuspect)
+	}
+
+	okAddr, stopOK := startCloseClientReadyTestServer(t, nodepb.CloseClientResponse{Success: true})
+	defer stopOK()
+	client.state = staticClusterState{nodes: []*cluster.NodeMeta{
+		{Cluster: config.Cluster{LocalNodeID: 2, GRPC: config.GRPC{Endpoint: okAddr}}},
+	}}
+
+	time.Sleep(40 * time.Millisecond)
+	if err := client.RequestCloseClient(context.Background(), 2, "client-a", "owner-a"); err != nil {
+		t.Fatalf("RequestCloseClient after cooldown returned error: %v", err)
+	}
+	if got := tracker.NodeTrafficState(2); got != cluster.TrafficStateReady {
+		t.Fatalf("after recovered RPC, state = %s, want %s", got, cluster.TrafficStateReady)
+	}
+}
+
+func startCloseClientErrorTestServer(t *testing.T, rpcErr error) (string, func()) {
+	t.Helper()
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+
+	server := grpc.NewServer()
+	healthServer := health.NewServer()
+	healthServer.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
+	grpc_health_v1.RegisterHealthServer(server, healthServer)
+	nodepb.RegisterClientCenterServer(server, &closeClientErrorServer{err: rpcErr})
+	go func() {
+		_ = server.Serve(listener)
+	}()
+
+	return listener.Addr().String(), func() {
+		server.Stop()
+		_ = listener.Close()
+	}
+}
+
+type closeClientErrorServer struct {
+	nodepb.UnimplementedClientCenterServer
+	err error
+}
+
+func (s *closeClientErrorServer) CloseClient(context.Context, *nodepb.CloseClientRequest) (*nodepb.CloseClientResponse, error) {
+	return nil, s.err
+}
+
 type closeClientTestServer struct {
 	nodepb.UnimplementedClientCenterServer
 	response nodepb.CloseClientResponse

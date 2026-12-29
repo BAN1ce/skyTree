@@ -181,7 +181,7 @@ func TestRestoreOutgoingInflight_RestoresAllOutgoingMessages(t *testing.T) {
 	}
 }
 
-func TestRestoreOutgoingInflight_DoesNotBlockWhenRestoredCountExceedsReceiveMaximum(t *testing.T) {
+func TestRestoreOutgoingInflight_ResumesWithinSmallerReceiveMaximum(t *testing.T) {
 	initClientPackageConfig(t)
 	logger.Logger = &logger.SkyLogger{Logger: zerolog.New(io.Discard)}
 
@@ -227,22 +227,62 @@ func TestRestoreOutgoingInflight_DoesNotBlockWhenRestoredCountExceedsReceiveMaxi
 		},
 	}
 
-	done := make(chan struct{})
-	go func() {
-		cl.restoreOutgoingInflightFromSession(context.Background(), sess)
-		close(done)
-	}()
+	if err := cl.restoreOutgoingInflightFromSession(context.Background(), sess); err != nil {
+		t.Fatal(err)
+	}
+	first, _ := cl.outgoingInflight.Get(7)
+	second, _ := cl.outgoingInflight.Get(8)
+	if first == nil || second == nil || !first.FlowTokenHeld || second.FlowTokenHeld || cl.publishBucket.RemainingToken() != 0 {
+		t.Fatal("expected only first restored packet in flight")
+	}
+	cl.outgoingInflight.Delete(7)
+	cl.publishBucket.PutToken()
+	cl.maybeRetransmitOutgoingInflight(cl.getDeliveryRunnerConfig())
+	second, _ = cl.outgoingInflight.Get(8)
+	if !second.FlowTokenHeld || second.LastSendTime.IsZero() || cl.publishBucket.RemainingToken() != 0 {
+		t.Fatal("pending packet did not use released window")
+	}
+}
 
-	select {
-	case <-done:
-	case <-time.After(200 * time.Millisecond):
-		t.Fatal("restore should not block when persisted inflight exceeds current Receive Maximum")
+func TestRestoreOutgoingInflight_RejectsDuplicatePacketID(t *testing.T) {
+	initClientPackageConfig(t)
+	logger.Logger = &logger.SkyLogger{Logger: zerolog.New(io.Discard)}
+
+	cl := NewClient(&bufferConn{})
+	cl.ID = "test-client"
+	cl.ctx, cl.cancel = context.WithCancelCause(context.Background())
+	cl.publishBucket = rate.NewBucket(2)
+	sess := &proto_session.Session{
+		ClientID: cl.ID,
+		UnfinishedMessages: []*proto_session.UnfinishedMessage{
+			{
+				MessageID:    uuid.NewString(),
+				PacketID:     7,
+				Qos:          2,
+				State:        proto_session.UnfinishedMessage_WAITING_PUBCOMP,
+				IsOutgoing:   true,
+				FirstPubTime: time.Unix(1, 0).UnixMicro(),
+			},
+			{
+				MessageID:    uuid.NewString(),
+				PacketID:     7,
+				Qos:          2,
+				State:        proto_session.UnfinishedMessage_WAITING_PUBCOMP,
+				IsOutgoing:   true,
+				FirstPubTime: time.Unix(2, 0).UnixMicro(),
+			},
+		},
 	}
-	if got := cl.outgoingInflight.Len(); got != 2 {
-		t.Fatalf("expected both inflight entries to be restored, got %d", got)
+
+	err := cl.restoreOutgoingInflightFromSession(context.Background(), sess)
+	if err == nil {
+		t.Fatal("expected duplicate packet id to reject session restore")
 	}
-	if got := cl.publishBucket.RemainingToken(); got != 0 {
-		t.Fatalf("expected restored first packet to occupy the only receive maximum token, got %d", got)
+	if got := cl.outgoingInflight.Len(); got != 0 {
+		t.Fatalf("expected no restored inflight entries, got %d", got)
+	}
+	if got := cl.publishBucket.RemainingToken(); got != 2 {
+		t.Fatalf("expected no token leak after rejected restore, got %d", got)
 	}
 }
 
@@ -287,7 +327,7 @@ func TestRestoreOutgoingInflight_RestoresQoS1ReplayCursor(t *testing.T) {
 	if !cl.outgoingReplayCursor.TaskTS.Equal(taskTS) {
 		t.Fatalf("expected task ts %s, got %s", taskTS, cl.outgoingReplayCursor.TaskTS)
 	}
-	lastTS, lastTask := cl.loadClientDeliveryCursor(delivery.CursorStore(cs))
+	lastTS, lastTask := cl.loadClientDeliveryCursor(runnerQueue{storage: cs, clientID: cl.getID(), epoch: cl.getStateEpoch()})
 	if !lastTS.Equal(taskTS.Add(-time.Microsecond)) {
 		t.Fatalf("expected replay start %s, got %s", taskTS.Add(-time.Microsecond), lastTS)
 	}
@@ -324,6 +364,19 @@ func TestRestoreOutgoingInflight_IgnoresOrdinaryQoS1Unfinished(t *testing.T) {
 }
 
 func TestRestoreOutgoingInflight_WaitingPubrec_RetransmitsPublishDupSamePacketID(t *testing.T) {
+	checkRestoredPublish(t, 2, 0)
+}
+
+func TestRestoreOutgoingInflight_BadgerQoS1(t *testing.T) {
+	checkRestoredPublish(t, 1, 0)
+}
+
+func TestRestoreOutgoingInflight_SequencedQoS1(t *testing.T) {
+	checkRestoredPublish(t, 1, 301)
+}
+
+func checkRestoredPublish(t *testing.T, qos byte, seq int64) {
+	t.Helper()
 	initClientPackageConfig(t)
 	logger.Logger = &logger.SkyLogger{Logger: zerolog.New(io.Discard)}
 
@@ -334,7 +387,7 @@ func TestRestoreOutgoingInflight_WaitingPubrec_RetransmitsPublishDupSamePacketID
 	msgID := uuid.MustParse("00000000-0000-0000-0000-000000000020")
 	taskID := uuid.MustParse("00000000-0000-0000-0000-000000000021")
 
-	// Build message payload with QoS0; retransmit should override to QoS2 and set DUP+PacketID.
+	// Build message payload with QoS0; retransmit should override QoS and set DUP+PacketID.
 	p := &packets.Publish{Topic: "t/a", QoS: 0, Retain: true, Payload: []byte("x")}
 	m := &brokerpublish.Message{SendClientID: "publisher"}
 	m.SetPublish(p)
@@ -364,24 +417,31 @@ func TestRestoreOutgoingInflight_WaitingPubrec_RetransmitsPublishDupSamePacketID
 	cl.component.plugin = &plugin.Plugins{}
 	cl.component.deliveryCursorStore = delivery.CursorStore(cs)
 
-	sess := &proto_session.Session{
-		ClientID: cl.ID,
-		UnfinishedMessages: []*proto_session.UnfinishedMessage{
-			{
-				MessageID:    msgID.String(),
-				PacketID:     42,
-				Qos:          2,
-				State:        proto_session.UnfinishedMessage_WAITING_PUBREC,
-				IsOutgoing:   true,
-				FirstPubTime: time.Now().UnixMicro(),
-			},
-		},
+	sess := &proto_session.Session{ClientID: cl.ID}
+	if qos == 1 {
+		ts := time.Unix(1, 0)
+		old := NewClient(&bufferConn{})
+		old.outgoingInflight.Put(&outgoingInflightEntry{PacketID: 42, QoS: 1, TaskID: taskID, TaskTS: ts, Seq: seq, MessageID: msgID, FirstPubTime: time.Now(), State: outInflightWaitingPubAck})
+		sess.UnfinishedMessages = old.collectOutgoingUnfinishedMessages()
+		if seq > 0 {
+			cl.setStateEpoch(4)
+			cl.component.deliveryCursorStore = &exactCursor{
+				fakeCursorStore: fakeCursorStore{loadMessagePayloadFn: cs.loadMessagePayloadFn},
+				task:            store.DeliveryTask{Seq: seq, TS: ts, TaskID: taskID, ClientID: cl.ID, MessageID: msgID},
+			}
+			if len(sess.UnfinishedMessages) != 1 || sess.UnfinishedMessages[0].GetDeliveryTaskUnixNano() != 0 {
+				t.Fatal("sequence-based recovery should not depend on local queue timestamps")
+			}
+		}
+	} else {
+		sess.UnfinishedMessages = []*proto_session.UnfinishedMessage{{
+			MessageID: msgID.String(), PacketID: 42, Qos: uint32(qos), State: proto_session.UnfinishedMessage_WAITING_PUBREC, IsOutgoing: true, FirstPubTime: time.Now().UnixMicro(),
+		}}
 	}
 
 	errCh := make(chan error, 1)
 	go func() {
-		cl.restoreOutgoingInflightFromSession(context.Background(), sess)
-		errCh <- nil
+		errCh <- cl.restoreOutgoingInflightFromSession(context.Background(), sess)
 	}()
 
 	_ = c2.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
@@ -402,10 +462,12 @@ func TestRestoreOutgoingInflight_WaitingPubrec_RetransmitsPublishDupSamePacketID
 	if pub.PacketID != 42 {
 		t.Fatalf("expected PacketID=42, got %d", pub.PacketID)
 	}
-	if pub.QoS != 2 {
-		t.Fatalf("expected QoS=2, got %d", pub.QoS)
+	if pub.QoS != qos {
+		t.Fatalf("expected QoS=%d, got %d", qos, pub.QoS)
 	}
-	_ = <-errCh
+	if err := <-errCh; err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestDeliveryRunner_WithRestoredInflight_SkipsInitialReadTasks(t *testing.T) {
@@ -441,7 +503,7 @@ func TestDeliveryRunner_WithRestoredInflight_SkipsInitialReadTasks(t *testing.T)
 		})
 	}
 
-	go cl.runClientDeliveryRunner()
+	go cl.runClientDeliveryRunner(cl.getID(), cl.getStateEpoch())
 
 	// Give it a moment; initial probe should be skipped when inflight exists.
 	time.Sleep(100 * time.Millisecond)
@@ -451,4 +513,52 @@ func TestDeliveryRunner_WithRestoredInflight_SkipsInitialReadTasks(t *testing.T)
 
 	cl.cancel(nil)
 	_ = c2.Close()
+}
+
+func TestRestoreBadgerSkipsAlreadyCommittedSnapshot(t *testing.T) {
+	initClientPackageConfig(t)
+	task := uuid.New()
+	ts := time.Now()
+	cs := &fakeCursorStore{
+		readCursorFn: func(context.Context, string) (*store.DeliveryCursor, error) {
+			return &store.DeliveryCursor{LastTS: ts, LastTaskID: task}, nil
+		},
+	}
+	cl := NewClient(&bufferConn{})
+	cl.ID = "committed"
+	cl.component.deliveryCursorStore = cs
+	err := cl.restoreOneOutgoingInflight(context.Background(), &proto_session.UnfinishedMessage{
+		MessageID: uuid.NewString(), DeliveryTaskID: task.String(), DeliveryTaskUnixNano: ts.UnixNano(), PacketID: 45, Qos: 1, IsOutgoing: true,
+	})
+	if err != nil || cs.readTasksCalls.Load() != 0 {
+		t.Fatalf("already committed delivery read again: %v", err)
+	}
+}
+
+func TestRestoreBadgerContinuesAfterFullPage(t *testing.T) {
+	initClientPackageConfig(t)
+	msg, last := uuid.New(), uuid.New()
+	ts := time.Unix(17, 0)
+	cl := NewClient(&bufferConn{})
+	cl.ID = "paged"
+	cl.component.deliveryCursorStore = &fakeCursorStore{
+		readTasksFn: func(_ context.Context, _ string, after time.Time, id uuid.UUID, limit int) ([]*store.DeliveryTask, error) {
+			if id == uuid.Nil {
+				page := make([]*store.DeliveryTask, limit)
+				for i := range page {
+					page[i] = &store.DeliveryTask{TS: ts, TaskID: uuid.New()}
+				}
+				page[limit-1].TaskID = last
+				return page, nil
+			}
+			if !after.Equal(ts) || id != last {
+				t.Fatalf("wrong continuation: %v %v", after, id)
+			}
+			return []*store.DeliveryTask{{MessageID: msg, TaskID: uuid.New(), TS: ts.Add(time.Second)}}, nil
+		},
+	}
+	got, err := cl.findDeliveryTaskByMessageID(context.Background(), msg, 0, 0, "")
+	if err != nil || got.MessageID != msg {
+		t.Fatalf("second page: %v %v", got, err)
+	}
 }

@@ -3,6 +3,7 @@ package config
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func validConnectAckPropertyForValidate() ConnectAckProperty {
@@ -18,9 +19,62 @@ func validConnectAckPropertyForValidate() ConnectAckProperty {
 
 func validBrokerForValidate() Broker {
 	return Broker{
-		Listen:             []string{"tcp://127.0.0.1:1883"},
-		ConnectAckProperty: validConnectAckPropertyForValidate(),
-		MessageRetry:       DefaultMessageRetryConfig(),
+		Listen:                         []string{"tcp://127.0.0.1:1883"},
+		ConnectionEstablishmentTimeout: 30 * time.Second,
+		MaxConnections:                 50000,
+		ConnectAckProperty:             validConnectAckPropertyForValidate(),
+		MessageRetry:                   DefaultMessageRetryConfig(),
+	}
+}
+
+func TestValidateRejectsInvalidBrokerConnectionProtection(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*Broker)
+		want   string
+	}{
+		{
+			name: "zero establishment timeout",
+			mutate: func(cfg *Broker) {
+				cfg.ConnectionEstablishmentTimeout = 0
+			},
+			want: "broker.connection_establishment_timeout must be positive",
+		},
+		{
+			name: "negative establishment timeout",
+			mutate: func(cfg *Broker) {
+				cfg.ConnectionEstablishmentTimeout = -time.Second
+			},
+			want: "broker.connection_establishment_timeout must be positive",
+		},
+		{
+			name: "zero max connections",
+			mutate: func(cfg *Broker) {
+				cfg.MaxConnections = 0
+			},
+			want: "broker.max_connections must be positive",
+		},
+		{
+			name: "negative max connections",
+			mutate: func(cfg *Broker) {
+				cfg.MaxConnections = -1
+			},
+			want: "broker.max_connections must be positive",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := AppConfig{
+				Broker:  validBrokerForValidate(),
+				Storage: validDeliveryStoreForValidate(),
+			}
+			tt.mutate(&cfg.Broker)
+			err := Validate(cfg)
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("Validate() error = %v, want containing %q", err, tt.want)
+			}
+		})
 	}
 }
 
@@ -270,6 +324,69 @@ func TestValidateRejectsClusterInsecureGRPCByDefault(t *testing.T) {
 	}
 }
 
+func TestValidateRejectsInsecureConnectHTTPAuthEndpoint(t *testing.T) {
+	cfg := AppConfig{
+		Broker:  validBrokerForValidate(),
+		Storage: validDeliveryStoreForValidate(),
+		Plugins: Plugins{Auth: AuthPlugin{
+			Enabled:             true,
+			ConnectHTTPEndpoint: "http://auth.example.local/connect",
+			ConnectTimeout:      5,
+		}},
+	}
+
+	err := Validate(cfg)
+	if err == nil {
+		t.Fatal("expected insecure connect http auth endpoint to fail validation")
+	}
+	if !strings.Contains(err.Error(), "plugins.auth.connect_http_endpoint must use https") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestValidateRejectsConnectGRPCAuthWithoutTLS(t *testing.T) {
+	cfg := AppConfig{
+		Broker:  validBrokerForValidate(),
+		Storage: validDeliveryStoreForValidate(),
+		Plugins: Plugins{Auth: AuthPlugin{
+			Enabled:             true,
+			ConnectGRPCEndpoint: "auth.example.local:443",
+			ConnectTimeout:      5,
+		}},
+	}
+
+	err := Validate(cfg)
+	if err == nil {
+		t.Fatal("expected grpc connect auth without tls to fail validation")
+	}
+	if !strings.Contains(err.Error(), "plugins.auth.connect_grpc_tls.enabled must be true") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestValidateRejectsAuthPacketHTTPEndpointWithoutHTTPS(t *testing.T) {
+	cfg := AppConfig{
+		Broker:  validBrokerForValidate(),
+		Storage: validDeliveryStoreForValidate(),
+		Plugins: Plugins{Auth: AuthPlugin{
+			Enabled: false,
+			Packet: AuthPacketConfig{
+				Enabled:      true,
+				HTTPEndpoint: "http://auth.example.local/auth",
+				Timeout:      5,
+			},
+		}},
+	}
+
+	err := Validate(cfg)
+	if err == nil {
+		t.Fatal("expected insecure packet auth http endpoint to fail validation")
+	}
+	if !strings.Contains(err.Error(), "plugins.auth.packet.http_endpoint must use https") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
 func TestValidateAllowsClusterInsecureGRPCWhenExplicitlyEnabled(t *testing.T) {
 	cfg := AppConfig{
 		Broker:  validBrokerForValidate(),
@@ -300,10 +417,12 @@ func TestValidateAllowsClusterInsecureGRPCWhenExplicitlyEnabled(t *testing.T) {
 func TestValidateRejectsWSSListenerWithoutBrokerTLS(t *testing.T) {
 	cfg := AppConfig{
 		Broker: Broker{
-			Listen:             []string{"wss://127.0.0.1:8443"},
-			TLS:                TLS{Enabled: false},
-			ConnectAckProperty: validConnectAckPropertyForValidate(),
-			MessageRetry:       DefaultMessageRetryConfig(),
+			Listen:                         []string{"wss://127.0.0.1:8443"},
+			ConnectionEstablishmentTimeout: 30 * time.Second,
+			MaxConnections:                 50000,
+			TLS:                            TLS{Enabled: false},
+			ConnectAckProperty:             validConnectAckPropertyForValidate(),
+			MessageRetry:                   DefaultMessageRetryConfig(),
 		},
 		Storage: validDeliveryStoreForValidate(),
 	}
@@ -320,7 +439,9 @@ func TestValidateRejectsWSSListenerWithoutBrokerTLS(t *testing.T) {
 func TestValidateAcceptsWSSListenerWithBrokerTLS(t *testing.T) {
 	cfg := AppConfig{
 		Broker: Broker{
-			Listen: []string{"wss://127.0.0.1:8443"},
+			Listen:                         []string{"wss://127.0.0.1:8443"},
+			ConnectionEstablishmentTimeout: 30 * time.Second,
+			MaxConnections:                 50000,
 			TLS: TLS{
 				Enabled:  true,
 				CertFile: "/tmp/cert.pem",
@@ -334,6 +455,22 @@ func TestValidateAcceptsWSSListenerWithBrokerTLS(t *testing.T) {
 
 	if err := Validate(cfg); err != nil {
 		t.Fatalf("expected wss listener with tls to pass validation: %v", err)
+	}
+}
+
+func TestValidateSkipsOpenAPITLSWhenOpenAPIDisabled(t *testing.T) {
+	cfg := AppConfig{
+		OpenAPI: OpenAPI{
+			Enabled: false,
+			TLS: TLS{
+				Enabled: true,
+			},
+		},
+		Broker:  validBrokerForValidate(),
+		Storage: validDeliveryStoreForValidate(),
+	}
+	if err := Validate(cfg); err != nil {
+		t.Fatalf("Validate() error = %v", err)
 	}
 }
 
@@ -357,9 +494,11 @@ func TestValidateRejectsUnsupportedStorageDriver(t *testing.T) {
 func TestValidateRejectsUnsupportedBrokerListenerProtocol(t *testing.T) {
 	cfg := AppConfig{
 		Broker: Broker{
-			Listen:             []string{"mqtt://127.0.0.1:1883"},
-			ConnectAckProperty: validConnectAckPropertyForValidate(),
-			MessageRetry:       DefaultMessageRetryConfig(),
+			Listen:                         []string{"mqtt://127.0.0.1:1883"},
+			ConnectionEstablishmentTimeout: 30 * time.Second,
+			MaxConnections:                 50000,
+			ConnectAckProperty:             validConnectAckPropertyForValidate(),
+			MessageRetry:                   DefaultMessageRetryConfig(),
 		},
 		Storage: validDeliveryStoreForValidate(),
 	}
@@ -399,6 +538,26 @@ func TestValidateBetaRejectsAllowInsecureClusterGRPC(t *testing.T) {
 		t.Fatal("expected beta profile to reject allow_insecure")
 	}
 	if !strings.Contains(err.Error(), "cluster.grpc.allow_insecure") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestValidateBetaRejectsPprof(t *testing.T) {
+	cfg := AppConfig{
+		OpenAPI: OpenAPI{
+			Enabled:       true,
+			Addr:          ":9526",
+			Observability: Observability{PprofEnabled: true},
+		},
+		Broker:  validBrokerForValidate(),
+		Storage: validScyllaDeliveryStoreForValidate(),
+	}
+
+	err := ValidateForProfile(cfg, ValidationProfileBeta)
+	if err == nil {
+		t.Fatal("expected beta profile to reject pprof")
+	}
+	if !strings.Contains(err.Error(), "openapi.observability.pprof_enabled") {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
@@ -466,7 +625,9 @@ func TestValidateRejectsClusterWithEmptyDataDir(t *testing.T) {
 func TestValidateRejectsBrokerOptionalMTLSWithoutCA(t *testing.T) {
 	cfg := AppConfig{
 		Broker: Broker{
-			Listen: []string{"tls://127.0.0.1:8883"},
+			Listen:                         []string{"tls://127.0.0.1:8883"},
+			ConnectionEstablishmentTimeout: 30 * time.Second,
+			MaxConnections:                 50000,
 			TLS: TLS{
 				Enabled:      true,
 				CertFile:     "/tmp/cert.pem",

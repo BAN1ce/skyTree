@@ -66,13 +66,13 @@ func (f *fakeRollbackStore) QueryProcessingTasksBefore(context.Context, string, 
 
 type fakeCursorStore struct{}
 
-func (f *fakeCursorStore) ReadCursor(context.Context, string) (*store.DeliveryCursor, error) {
-	return &store.DeliveryCursor{LastTS: time.Time{}, LastTaskID: uuid.Nil}, nil
+func (f *fakeCursorStore) ReadCursor(_ context.Context, request store.DeliveryCursorReadRequest) (*store.DeliveryCursor, error) {
+	return &store.DeliveryCursor{ClientID: request.ClientID, StateEpoch: request.ExpectedStateEpoch, LastTS: time.Time{}, LastTaskID: uuid.Nil}, nil
 }
 func (f *fakeCursorStore) AdvanceCursor(context.Context, store.DeliveryCursor) error {
 	return nil
 }
-func (f *fakeCursorStore) ReadTasks(context.Context, string, time.Time, uuid.UUID, int) ([]*store.DeliveryTask, error) {
+func (f *fakeCursorStore) ReadTasks(context.Context, store.DeliveryReadRequest) ([]*store.DeliveryTask, error) {
 	return nil, nil
 }
 func (f *fakeCursorStore) LoadMessagePayload(context.Context, uuid.UUID) ([]byte, error) {

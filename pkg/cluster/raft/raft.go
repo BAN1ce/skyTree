@@ -2,6 +2,7 @@ package raft
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"sync"
 	"time"
@@ -126,6 +127,9 @@ func (c *Cluster) Close() error {
 }
 
 func (c *Cluster) GetLeader(clusterID uint64) (uint64, bool, error) {
+	if c == nil || c.node == nil {
+		return 0, false, fmt.Errorf("raft cluster is not ready for clusterID %d", clusterID)
+	}
 	leaderNodeID, ok, err := c.node.GetLeaderID(clusterID)
 	if err == nil && ok {
 		metric.SetRaftGroupLeader(ClusterName(clusterID), clusterID, leaderNodeID)

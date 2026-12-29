@@ -33,6 +33,60 @@ func TestConsoleRoutesDisabledWhenConfigDisabled(t *testing.T) {
 	}
 }
 
+func TestRuntimeSubscriptionsRouteWorksWhenConsoleDisabled(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	logger.LoadForTest()
+
+	a := NewAPI(":0", &Component{
+		Runtime: fakeRuntimeProvider{},
+	})
+	a.httpServer = gin.New()
+	a.route()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/runtime/clients/client-a/subscriptions", nil)
+	rec := httptest.NewRecorder()
+	a.httpServer.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected runtime subscriptions to return 200, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Total int `json:"total"`
+			Items []struct {
+				Topic string `json:"topic"`
+				QoS   int    `json:"qos"`
+			} `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	if !body.Success || body.Data.Total != 1 || body.Data.Items[0].Topic != "/p1/d1/down/#" || body.Data.Items[0].QoS != 1 {
+		t.Fatalf("body = %+v", body)
+	}
+}
+
+func TestRuntimeSubscriptionsRouteRejectsMissingClientID(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	logger.LoadForTest()
+
+	a := NewAPI(":0", &Component{
+		Runtime: fakeRuntimeProvider{},
+	})
+	a.httpServer = gin.New()
+	a.route()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/runtime/clients/%20/subscriptions", nil)
+	rec := httptest.NewRecorder()
+	a.httpServer.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected missing client id to return 400, got %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestConsoleRoutesRequireBasicAuth(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	logger.LoadForTest()
@@ -122,7 +176,7 @@ func TestConsoleClusterNodeActionRequiresBasicAuth(t *testing.T) {
 	logger.LoadForTest()
 
 	a := newConsoleTestAPI()
-	req := newClusterActionTestRequest("node-1", ConsoleClusterNodeAction{Action: "restart"})
+	req := newClusterActionTestRequest("node-1", ConsoleClusterNodeAction{Action: "decommission"})
 	rec := httptest.NewRecorder()
 	a.httpServer.ServeHTTP(rec, req)
 
@@ -136,7 +190,7 @@ func TestConsoleClusterNodeActionDispatchesWithBasicAuth(t *testing.T) {
 	logger.LoadForTest()
 
 	a := newConsoleTestAPI()
-	req := newClusterActionTestRequest("node-1", ConsoleClusterNodeAction{Action: "restart"})
+	req := newClusterActionTestRequest("node-1", ConsoleClusterNodeAction{Action: "decommission"})
 	req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("admin:secret")))
 	rec := httptest.NewRecorder()
 	a.httpServer.ServeHTTP(rec, req)
@@ -178,7 +232,7 @@ type fakeConsoleProvider struct{}
 func (fakeConsoleProvider) GetSummary(context.Context) (*ConsoleSummary, error) {
 	return &ConsoleSummary{
 		Timestamp:     time.Unix(1, 0),
-		ServerPort:    9526,
+		OpenAPIAddr:   ":9526",
 		MetricsPath:   "/metrics",
 		OnlineClients: 1,
 	}, nil
@@ -231,7 +285,7 @@ func (fakeConsoleProvider) RunClusterNodeAction(
 ) (*ConsoleClusterNodeActionResult, error) {
 	return &ConsoleClusterNodeActionResult{
 		Node:   "node-1",
-		Action: "restart",
+		Action: "decommission",
 		Status: "accepted",
 	}, nil
 }
@@ -242,4 +296,15 @@ func newClusterActionTestRequest(node string, action ConsoleClusterNodeAction) *
 		panic(err)
 	}
 	return httptest.NewRequest(http.MethodPost, "/api/v1/console/cluster/nodes/"+node+"/actions", &body)
+}
+
+type fakeRuntimeProvider struct{}
+
+func (fakeRuntimeProvider) GetClientSubscriptions(context.Context, string) (*RuntimeSubscriptionList, error) {
+	return &RuntimeSubscriptionList{
+		Total: 1,
+		Items: []ConsoleSubscriptionSummary{
+			{Topic: "/p1/d1/down/#", QoS: 1},
+		},
+	}, nil
 }

@@ -11,32 +11,29 @@ import (
 // CreateSub 创建或更新客户端订阅，并维护客户端到分片的反向索引。
 func (t *MemorySubCenter) CreateSub(ctx context.Context, req *proto2.SubRequest) (*proto2.SubResponse, error) {
 	_ = ctx
-	response := &proto2.SubResponse{
-		Topics: make(map[string]int32),
+	t.stateMux.Lock()
+	defer t.stateMux.Unlock()
+	return t.createSubLocked(req)
+}
+
+func (t *MemorySubCenter) createSubLocked(req *proto2.SubRequest) (*proto2.SubResponse, error) {
+	response := &proto2.SubResponse{Topics: make(map[string]int32), Results: make([]*proto2.SubResult, len(req.GetTopics()))}
+	for j := range response.Results {
+		response.Results[j] = &proto2.SubResult{GrantedQoS: -1}
 	}
 	var errs error
-
-	// Fencing：确保订阅请求来自当前连接 owner。
-	if req.GetOwnerToken() != "" {
-		stored := t.getOwnerToken(req.GetClientID())
-		if stored == "" {
-			// 重启后或显式设置 owner token 前的首次写入，接受并绑定该 owner。
-			t.setOwnerToken(req.GetClientID(), req.GetOwnerToken())
-		} else if stored != req.GetOwnerToken() {
-			// 预期内的 fencing 失败不能作为 Raft apply 错误返回，只通过 ack=-1 表达失败。
-			for _, subOption := range req.GetTopics() {
-				topic := subOption.GetTopic()
-				if topic == "" {
-					continue
-				}
+	if !t.clientFenceMatchesLocked(req.GetClientID(), req.GetOwnerToken(), req.GetStateEpoch()) {
+		// fencing 失败是可分类业务结果，不能让 Raft apply 失败并触发不确定重试。
+		for _, subOption := range req.GetTopics() {
+			if topic := subOption.GetTopic(); topic != "" {
 				response.Topics[topic] = -1
 			}
-			response.Success = false
-			return response, nil
 		}
+		response.Success = false
+		return response, nil
 	}
 
-	for _, subOption := range req.Topics {
+	for j, subOption := range req.Topics {
 		topic := subOption.GetTopic()
 		shardKey := shardKeyFromTopic(topic)
 		shard := t.getOrCreateShard(shardKey)
@@ -62,9 +59,14 @@ func (t *MemorySubCenter) CreateSub(ctx context.Context, req *proto2.SubRequest)
 			t.index.inc(req.ClientID, shardKey)
 		}
 		response.Topics[topic] = subOption.GetQoS()
+		response.Results[j].GrantedQoS = subOption.GetQoS()
+		response.Results[j].Created = !already
 	}
 
-	return response, errs
+	response.Success = errs == nil
+	// Raft IStateMachine.Update treats a non-nil error as an unrecoverable
+	// replica failure. Per-topic failures stay in the response instead.
+	return response, nil
 }
 
 // DeleteSub 删除客户端订阅，并按 MQTT 语义返回每个 topic 的取消订阅结果码。
@@ -72,15 +74,14 @@ func (t *MemorySubCenter) DeleteSub(ctx context.Context, req *proto2.UnSubReques
 	_ = ctx
 	response := &proto2.UnSubResponse{}
 
-	// Fencing：确保取消订阅请求来自当前连接 owner。
-	if req.GetOwnerToken() != "" {
-		if stored := t.getOwnerToken(req.GetClientID()); stored != req.GetOwnerToken() {
-			// 与 CreateSub 一致，owner 不匹配只体现在业务响应中，不作为 Raft apply 错误。
-			for range req.GetTopics() {
-				response.Topics = append(response.Topics, -1)
-			}
-			return response, nil
+	t.stateMux.Lock()
+	defer t.stateMux.Unlock()
+
+	if !t.clientFenceMatchesLocked(req.GetClientID(), req.GetOwnerToken(), req.GetStateEpoch()) {
+		for range req.GetTopics() {
+			response.Topics = append(response.Topics, -1)
 		}
+		return response, nil
 	}
 
 	for _, topic := range req.Topics {
@@ -113,6 +114,8 @@ func (t *MemorySubCenter) DeleteSub(ctx context.Context, req *proto2.UnSubReques
 // DeleteTopic 删除指定 topic filter 下的所有订阅。
 func (t *MemorySubCenter) DeleteTopic(ctx context.Context, req *proto2.DeleteTopicRequest) (*proto2.DeleteTopicResponse, error) {
 	_ = ctx
+	t.stateMux.Lock()
+	defer t.stateMux.Unlock()
 	response := &proto2.DeleteTopicResponse{Success: true}
 
 	shardKey := shardKeyFromTopic(req.Topic)
@@ -129,41 +132,41 @@ func (t *MemorySubCenter) DeleteTopic(ctx context.Context, req *proto2.DeleteTop
 	return response, nil
 }
 
-// DeleteClient 删除客户端在所有分片中的订阅，owner token 存在时会执行 fencing 校验。
+// DeleteClient 使用 OwnerToken 与 StateEpoch 双 fence 删除客户端订阅。
+// session 生命周期清理仍必须使用 ApplyClientStateTransition 的 RETIRE/REPLACE；本接口只供
+// 当前 active session 的显式业务删除，Force 绕过路径已禁用。
 func (t *MemorySubCenter) DeleteClient(ctx context.Context, req *proto2.DeleteClientRequest) (*proto2.DeleteClientResponse, error) {
 	_ = ctx
-	// OwnerToken 存在时只允许当前 owner 删除；空 token 表示管理面或兼容路径的强制删除。
-	if req.GetOwnerToken() != "" {
-		if stored := t.getOwnerToken(req.GetClientID()); stored != req.GetOwnerToken() {
-			return &proto2.DeleteClientResponse{Success: false}, nil
-		}
+	if req.GetClientID() == "" {
+		return &proto2.DeleteClientResponse{Success: false}, errors.New("client id is required")
 	}
-	shardKeys := t.index.shardsForClient(req.ClientID)
-	if len(shardKeys) == 0 {
-		return &proto2.DeleteClientResponse{Success: true}, nil
+	if req.GetForce() {
+		return &proto2.DeleteClientResponse{Success: false}, errors.New("force delete client is disabled")
 	}
+	if req.GetOwnerToken() == "" || req.GetStateEpoch() == 0 {
+		return &proto2.DeleteClientResponse{Success: false}, errors.New("owner token and state epoch are required")
+	}
+	t.stateMux.Lock()
+	defer t.stateMux.Unlock()
+	if !t.clientFenceMatchesLocked(req.GetClientID(), req.GetOwnerToken(), req.GetStateEpoch()) {
+		return &proto2.DeleteClientResponse{Success: false}, nil
+	}
+	t.removeClientSubscriptionsLocked(req.GetClientID())
+	return &proto2.DeleteClientResponse{Success: true}, nil
+}
 
+// removeClientSubscriptionsLocked 只删除订阅数据，调用方必须持有 stateMux 写锁。
+// 它刻意不修改 client state，保证 REPLACE/RETIRE 可以在同一临界区决定新 fence。
+func (t *MemorySubCenter) removeClientSubscriptionsLocked(clientID string) {
+	shardKeys := t.index.shardsForClient(clientID)
 	for _, shardKey := range shardKeys {
 		shard, ok := t.getShard(shardKey)
 		if !ok {
 			continue
 		}
 		shard.mux.Lock()
-		shard.sub.deleteClient(req.ClientID)
+		shard.sub.deleteClient(clientID)
 		shard.mux.Unlock()
 	}
-	// 所有分片清理完成后再删除反向索引。
-	t.index.deleteClient(req.ClientID)
-
-	return &proto2.DeleteClientResponse{Success: true}, nil
-}
-
-// SetClientOwnerToken 设置客户端当前 owner token，用于后续订阅写入的 fencing 校验。
-func (t *MemorySubCenter) SetClientOwnerToken(ctx context.Context, req *proto2.SetClientOwnerTokenRequest) (*proto2.SetClientOwnerTokenResponse, error) {
-	_ = ctx
-	if req.GetClientID() == "" {
-		return &proto2.SetClientOwnerTokenResponse{Success: false}, nil
-	}
-	t.setOwnerToken(req.GetClientID(), req.GetOwnerToken())
-	return &proto2.SetClientOwnerTokenResponse{Success: true}, nil
+	t.index.deleteClient(clientID)
 }

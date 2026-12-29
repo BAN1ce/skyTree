@@ -188,6 +188,18 @@ func TestMatchTopicClient_SysTopicRootWildcardDoesNotMatch(t *testing.T) {
 	}
 }
 
+func TestMatchTopicClient_SysTopicEncodedClientIDMatchesManagementFilter(t *testing.T) {
+	s := NewSubCore()
+	if err := s.createSub("manager", &proto.SubOption{QoS: 1, Topic: "$SYS/brokers/+/clients/#"}); err != nil {
+		t.Fatalf("createSub error: %v", err)
+	}
+
+	got := s.matchTopicClient("$SYS/brokers/node%2F1/clients/c%2F9%2B%25/connected")
+	if got["manager"] == nil {
+		t.Fatalf("expected encoded $SYS lifecycle topic to match management filter, got: %v", got)
+	}
+}
+
 func TestMatchTopicClient_DollarTopicRootWildcardDoesNotMatch(t *testing.T) {
 	s := NewSubCore()
 	if err := s.createSub("cHash", &proto.SubOption{QoS: 1, Topic: "#"}); err != nil {

@@ -77,7 +77,12 @@ func (c *Client) write(packet *clientcap.WritePacket) error {
 		}
 		return err
 	}
-	c.markAcceptedConnAck(packet.Packet)
+	if err := c.markAcceptedConnAck(packet.Packet); err != nil {
+		if c.cancel != nil {
+			c.cancel(err)
+		}
+		return err
+	}
 	return nil
 }
 
@@ -493,8 +498,12 @@ func outboundWriteTopic(packet *packets.ControlPacket) string {
 	return publish.Topic
 }
 
-func (c *Client) markAcceptedConnAck(packet *packets.ControlPacket) {
+func (c *Client) markAcceptedConnAck(packet *packets.ControlPacket) error {
 	if connAck, ok := packet.Content.(*packets.ConnAck); ok && !mqtt5ReasonCodeIsError(connAck.ReasonCode) {
+		if err := c.conn.SetReadDeadline(time.Time{}); err != nil {
+			return fmt.Errorf("clear connection establishment read deadline: %w", err)
+		}
 		c.connAckAccepted.Store(true)
 	}
+	return nil
 }

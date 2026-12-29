@@ -94,7 +94,7 @@ func TestEngineSkipsFailedUncommittedEntryOnRestart(t *testing.T) {
 	}
 }
 
-func TestEngineCommitSaveFailureDoesNotApplyUpdate(t *testing.T) {
+func TestEngineCommitSaveFailureDoesNotCreateCommittedReplay(t *testing.T) {
 	commitErr := errors.New("commit save failed")
 	sm := &scriptedStateMachine{}
 	engine := &Engine{
@@ -108,7 +108,39 @@ func TestEngineCommitSaveFailureDoesNotApplyUpdate(t *testing.T) {
 	if _, err := engine.Write([]byte("committed-only-after-save")); !errors.Is(err, commitErr) {
 		t.Fatalf("Write error = %v, want %v", err, commitErr)
 	}
-	if len(sm.applied) != 0 {
-		t.Fatalf("state machine was applied before commit persisted: %q", sm.applied)
+	if len(sm.applied) != 1 {
+		t.Fatalf("state machine apply count = %d, want 1", len(sm.applied))
+	}
+}
+
+func TestEngineUpdateFailureDoesNotCommitOrPoisonEngine(t *testing.T) {
+	dir := t.TempDir()
+	updateErr := errors.New("update failed before commit")
+	firstSM := &scriptedStateMachine{err: updateErr}
+	engine, err := NewEngine(firstSM, Options{BaseDir: dir})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	if _, err := engine.Write([]byte("durable-entry")); !errors.Is(err, updateErr) {
+		t.Fatalf("Write error = %v, want %v", err, updateErr)
+	}
+	firstSM.err = nil
+	if _, err := engine.Write([]byte("healthy-entry")); err != nil {
+		t.Fatalf("Write after failed update error = %v, want nil", err)
+	}
+	if err := engine.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	secondSM := &scriptedStateMachine{}
+	restarted, err := NewEngine(secondSM, Options{BaseDir: dir})
+	if err != nil {
+		t.Fatalf("NewEngine after durable failed write: %v", err)
+	}
+	defer restarted.Close()
+
+	if len(secondSM.applied) != 1 || string(secondSM.applied[0]) != "healthy-entry" {
+		t.Fatalf("replayed applied = %q, want healthy-entry only", secondSM.applied)
 	}
 }

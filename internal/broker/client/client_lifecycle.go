@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"sync"
 	"time"
 
@@ -13,10 +14,10 @@ import (
 	"github.com/BAN1ce/skyTree/pkg"
 	"github.com/BAN1ce/skyTree/pkg/brokerapi/clientcap"
 	"github.com/BAN1ce/skyTree/pkg/brokerapi/session"
+	"github.com/BAN1ce/skyTree/pkg/metric"
 	packets "github.com/BAN1ce/skyTree/pkg/mqtt5"
 	"github.com/BAN1ce/skyTree/pkg/mqtt5/wire"
 	"github.com/BAN1ce/skyTree/proto/proto_session"
-	"github.com/BAN1ce/skyTree/proto/proto_topic"
 	"github.com/BAN1ce/skyTree/proto/proto_will_delay"
 	"github.com/google/uuid"
 )
@@ -37,6 +38,10 @@ func (c *Client) Run(ctx context.Context, handler []Handler) {
 			logger.Logger.Error().Err(err).Msg("close failed")
 		}
 	}()
+	if err = c.beginConnectionEstablishment(); err != nil {
+		logger.Logger.Info().Str("client", c.MetaString()).Err(err).Msg("set connection establishment deadline failed")
+		return
+	}
 
 	for {
 		select {
@@ -50,10 +55,15 @@ func (c *Client) Run(ctx context.Context, handler []Handler) {
 				MaxPacketSize: brokerCfg.ConnectAckProperty.MaximumPacketSize,
 			})
 			if err != nil {
+				var netErr net.Error
+				establishmentTimeout := !c.connAckAccepted.Load() && errors.As(err, &netErr) && netErr.Timeout()
+				if establishmentTimeout {
+					metric.MQTTConnectionEstablishmentTimeoutsTotal.Inc()
+				}
 				logger.Logger.Info().Str("client", c.MetaString()).Err(err).Msg("read controlPacket error")
 				if c.canSendDisconnect() {
 					_ = c.write(&clientcap.WritePacket{Packet: disconnectForReadPacketError(err)})
-				} else {
+				} else if !establishmentTimeout {
 					_ = c.failConnectForReadPacketError(err)
 				}
 				return
@@ -67,6 +77,19 @@ func (c *Client) Run(ctx context.Context, handler []Handler) {
 			}
 		}
 	}
+}
+
+func (c *Client) beginConnectionEstablishment() error {
+	if c == nil || c.conn == nil {
+		return fmt.Errorf("connection is required")
+	}
+	if c.component == nil || c.component.cfg.ConnectionEstablishmentTimeout <= 0 {
+		return fmt.Errorf("connection establishment timeout must be positive")
+	}
+	if err := c.conn.SetReadDeadline(time.Now().Add(c.component.cfg.ConnectionEstablishmentTimeout)); err != nil {
+		return fmt.Errorf("set read deadline: %w", err)
+	}
+	return nil
 }
 
 func (c *Client) canSendDisconnect() bool {
@@ -165,13 +188,13 @@ func (c *Client) collectOutgoingUnfinishedMessages() []*proto_session.Unfinished
 		if e == nil || e.PacketID == 0 {
 			continue
 		}
-		if e.QoS == 1 && !e.Retained {
+		if e.Acked {
 			continue
 		}
 		st := proto_session.UnfinishedMessage_WAITING_PUBACK
 		switch e.QoS {
 		case 1:
-			if !e.Retained {
+			if !e.Retained && e.Seq == 0 && e.TaskID == uuid.Nil {
 				continue
 			}
 			st = proto_session.UnfinishedMessage_WAITING_PUBACK
@@ -188,8 +211,13 @@ func (c *Client) collectOutgoingUnfinishedMessages() []*proto_session.Unfinished
 		if !e.FirstPubTime.IsZero() {
 			firstUS = e.FirstPubTime.UnixMicro()
 		}
+		var taskNS int64
+		if e.Seq == 0 && !e.TaskTS.IsZero() && !e.Retained {
+			taskNS = e.TaskTS.UnixNano()
+		}
 		out = append(out, &proto_session.UnfinishedMessage{
-			MessageID:     e.MessageID.String(),
+			DeliveryTaskUnixNano: taskNS,
+			DeliverySeq:          e.Seq, DeliveryTaskID: e.TaskID.String(), MessageID: e.MessageID.String(),
 			PacketID:      uint32(e.PacketID),
 			Qos:           uint32(e.QoS),
 			State:         st,
@@ -207,40 +235,6 @@ func (c *Client) collectOutgoingUnfinishedMessages() []*proto_session.Unfinished
 	return out
 }
 
-func (c *Client) collectOutgoingReplayCursor() *proto_session.OutgoingReplayCursor {
-	if c == nil || c.outgoingInflight == nil {
-		return nil
-	}
-	entries := c.outgoingInflight.All()
-	if len(entries) == 0 {
-		return nil
-	}
-
-	var earliest *outgoingInflightEntry
-	for _, e := range entries {
-		if e == nil || e.Acked || e.Retained || e.QoS != 1 || e.TaskID == uuid.Nil {
-			continue
-		}
-		if earliest == nil || outgoingInflightLess(e, earliest) {
-			cp := *e
-			earliest = &cp
-		}
-	}
-	if earliest == nil {
-		return nil
-	}
-	logger.Logger.Debug().
-		Str("client", c.getID()).
-		Str("task_id", earliest.TaskID.String()).
-		Int64("task_unix_micro", earliest.TaskTS.UnixMicro()).
-		Msg("saving outgoing qos1 replay cursor")
-	return &proto_session.OutgoingReplayCursor{
-		TaskUnixMicro: earliest.TaskTS.UnixMicro(),
-		TaskID:        earliest.TaskID.String(),
-		Generation:    earliest.Generation,
-	}
-}
-
 func (c *Client) persistUnfinishedMessagesToSession(ctx context.Context) {
 	if c == nil || c.component == nil || c.component.sessionCenter == nil {
 		return
@@ -256,7 +250,6 @@ func (c *Client) persistUnfinishedMessagesToSession(ctx context.Context) {
 	if allUnfinished == nil {
 		allUnfinished = make([]*proto_session.UnfinishedMessage, 0)
 	}
-	outgoingReplayCursor := c.collectOutgoingReplayCursor()
 
 	disconnectFlag := c.disconnectWithoutWill.Load()
 	clearWill := disconnectFlag != 4 && disconnectFlag != -1
@@ -272,7 +265,6 @@ func (c *Client) persistUnfinishedMessagesToSession(ctx context.Context) {
 		ClientID:              c.getID(),
 		OwnerToken:            c.getOwnerToken(),
 		UnfinishedMessages:    allUnfinished,
-		OutgoingReplayCursor:  outgoingReplayCursor,
 		ClearWill:             clearWill,
 		SessionExpiryInterval: c.sessionExpiryInterval,
 		NowUnixNano:           time.Now().UnixNano(),
@@ -281,13 +273,11 @@ func (c *Client) persistUnfinishedMessagesToSession(ctx context.Context) {
 			Str("client", c.getID()).
 			Err(err).
 			Int("unfinished_count", len(allUnfinished)).
-			Bool("has_outgoing_replay_cursor", outgoingReplayCursor != nil).
 			Msg("failed to save unfinished messages to session")
 	} else {
 		logger.Logger.Info().
 			Str("client", c.getID()).
 			Int("unfinished_count", len(allUnfinished)).
-			Bool("has_outgoing_replay_cursor", outgoingReplayCursor != nil).
 			Bool("clear_will", clearWill).
 			Msg("successfully saved unfinished messages to session")
 	}
@@ -334,29 +324,20 @@ func sessionExpiryDuration(interval uint32) (time.Duration, bool) {
 	}
 }
 
+// cleanupExpiredSessionState 只唤醒后台过期扫描。
+//
+// 降级一致模型里客户端关闭路径不再提交 durable cleanup job，也不会让 cleanup 结果阻塞
+// 下一次 CONNECT。session center 是连接权威；旧派生状态由 epoch/token fencing 隔离。
 func (c *Client) cleanupExpiredSessionState(ctx context.Context, deleteSession bool) {
-	if c == nil || c.component == nil || c.getID() == "" {
+	_ = ctx
+	if c == nil || c.component == nil || c.getID() == "" || c.getOwnerToken() == "" {
 		return
 	}
-	if c.component.subCenter != nil {
-		if _, err := c.component.subCenter.DeleteClient(ctx, &proto_topic.DeleteClientRequest{
-			ClientID:   c.getID(),
-			OwnerToken: c.getOwnerToken(),
-		}); err != nil {
-			logger.Logger.Error().
-				Err(err).
-				Str("client", c.getID()).
-				Msg("failed to delete subscriptions for expired session")
-		}
+	if !deleteSession || c.component.sessionCenter == nil {
+		return
 	}
-	c.deleteClientDeliveryState(ctx, "expired session")
-	if deleteSession && c.component.sessionCenter != nil {
-		if err := c.component.sessionCenter.DeleteSession(ctx, &proto_session.DeleteSessionRequest{ClientID: c.getID()}); err != nil {
-			logger.Logger.Error().
-				Err(err).
-				Str("client", c.getID()).
-				Msg("failed to delete expired session")
-		}
+	if c.component.expiredSessionCleanupNotifier != nil {
+		c.component.expiredSessionCleanupNotifier()
 	}
 }
 
@@ -377,16 +358,45 @@ func (c *Client) deleteClientDeliveryState(ctx context.Context, reason string) {
 	}
 }
 
-func shouldExpireClosedClient(ctx context.Context, center session.Center, clientID, ownerToken string) bool {
+func shouldExpireClosedClient(ctx context.Context, center session.Center, clientID, ownerToken string, hasLocalReplacement func() bool) bool {
 	if center == nil || clientID == "" || ownerToken == "" {
-		return true
+		return false
 	}
 	resp, err := center.GetSessionOwner(ctx, &proto_session.ReadSessionOwnerRequest{ClientID: clientID})
 	if err != nil || resp == nil || !resp.GetExist() || resp.GetOwner() == nil {
+		if hasLocalReplacement != nil && hasLocalReplacement() {
+			return false
+		}
 		return true
 	}
 	owner := resp.GetOwner()
-	return !owner.GetOnline() && owner.GetOwnerToken() == ownerToken
+	if owner.GetOwnerToken() != ownerToken {
+		return false
+	}
+	return !owner.GetOnline()
+}
+
+func (c *Client) hasLocalReplacementConnection() bool {
+	if c == nil || c.component == nil || c.component.clientManager == nil || c.getID() == "" {
+		return false
+	}
+	live, ok := c.component.clientManager.ReadClient(c.getID())
+	return ok && live != nil && live != c
+}
+
+func hasLocalReplacementConnection(component *Component, clientID, ownerToken string) bool {
+	if component == nil || component.clientManager == nil || clientID == "" {
+		return false
+	}
+	live, ok := component.clientManager.ReadClient(clientID)
+	if !ok || live == nil {
+		return false
+	}
+	return live.getOwnerToken() != ownerToken
+}
+
+func (c *Client) shouldExpireClosedSession(ctx context.Context) bool {
+	return shouldExpireClosedClient(ctx, c.component.sessionCenter, c.getID(), c.getOwnerToken(), c.hasLocalReplacementConnection)
 }
 
 func (c *Client) brokerLifecycleContext() context.Context {
@@ -394,6 +404,23 @@ func (c *Client) brokerLifecycleContext() context.Context {
 		return c.component.lifecycleCtx
 	}
 	return context.Background()
+}
+
+const defaultShutdownPersistTimeout = 10 * time.Second
+
+// newShutdownPersistContext is the context used to flush MQTT session state
+// while a client or the process is closing. It is always derived from
+// context.Background, never from the broker run/lifecycle context.
+//
+// The run context is cancelled to stop accepting new work. raft.Client.Write
+// returns immediately when its context is already cancelled, so persist must
+// not inherit that cancellation. The timeout bounds how long close will wait
+// before the process is allowed to exit.
+func newShutdownPersistContext(timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout <= 0 {
+		timeout = defaultShutdownPersistTimeout
+	}
+	return context.WithTimeout(context.Background(), timeout)
 }
 
 func (c *Client) scheduleLifecycleTimerTask(delay time.Duration, task func(context.Context)) {
@@ -425,8 +452,12 @@ func (c *Client) scheduleLifecycleTimerTask(delay time.Duration, task func(conte
 	}()
 }
 
+// scheduleSessionExpiryCleanup 为关闭后的 Session 安排统一过期处理。
+//
+// expiry=0 时立即唤醒 broker worker；延迟过期时，本地 timer 只负责到期校验、
+// 可选 Will 发布和后台清理唤醒。CONNECT 不等待这些派生状态清理完成。
 func (c *Client) scheduleSessionExpiryCleanup(publishWillAtExpiry bool) {
-	if c == nil || c.component == nil {
+	if c == nil || c.component == nil || !c.hasSessionOwnership() {
 		return
 	}
 	expiry, expires := sessionExpiryDuration(c.sessionExpiryInterval)
@@ -436,6 +467,8 @@ func (c *Client) scheduleSessionExpiryCleanup(publishWillAtExpiry bool) {
 	if expiry == 0 {
 		ctx, cancel := context.WithTimeout(c.brokerLifecycleContext(), 10*time.Second)
 		defer cancel()
+		// SaveOfflineState 已经用 owner token fencing 保护 session center 写入。
+		// 这里仅唤醒后台清理；新连接不会因为旧派生状态清理滞后而被阻塞。
 		c.cleanupExpiredSessionState(ctx, true)
 		return
 	}
@@ -462,7 +495,9 @@ func (c *Client) scheduleSessionExpiryCleanup(publishWillAtExpiry bool) {
 	}
 
 	c.scheduleLifecycleTimerTask(expiry, func(ctx context.Context) {
-		if !shouldExpireClosedClient(ctx, component.sessionCenter, clientID, ownerToken) {
+		if !shouldExpireClosedClient(ctx, component.sessionCenter, clientID, ownerToken, func() bool {
+			return hasLocalReplacementConnection(component, clientID, ownerToken)
+		}) {
 			return
 		}
 		publisher.publish(ctx, publishContent, willDelay)
@@ -562,6 +597,8 @@ func (c *Client) hasOwnerTokenForWill(operation string) bool {
 	return true
 }
 
+// scheduleWillDelay 创建包含稳定 MessageID 和完整 Will 快照的持久任务。
+// 成功后 scanner 不再依赖 Session 中的 Will 正文；写入失败时保留既有本地 timer 回退行为。
 func (c *Client) scheduleWillDelay(ctx context.Context, willDelay time.Duration) bool {
 	if willDelay <= 0 || c == nil || c.component == nil {
 		return false
@@ -578,6 +615,8 @@ func (c *Client) scheduleWillDelay(ctx context.Context, willDelay time.Duration)
 		ClientID:             c.getID(),
 		ScheduledPublishTime: scheduledPublishTime,
 		OwnerToken:           ownerToken,
+		MessageID:            uuid.NewString(),
+		WillMessage:          session.PublishToWillMessage(c.willMessage.GetPublish(), willDelay),
 	}); err != nil {
 		logger.Logger.Error().
 			Err(err).
@@ -594,6 +633,8 @@ func (c *Client) scheduleWillDelay(ctx context.Context, willDelay time.Duration)
 	return true
 }
 
+// scheduleWillAtSessionExpiryTask 在 Session 先于 Will Delay 到期时创建持久 Will 任务。
+// 任务时间使用 Session expiry，但快照仍保留 CONNECT 中的原始 Will Delay 属性。
 func (c *Client) scheduleWillAtSessionExpiryTask(ctx context.Context, expiry time.Duration) bool {
 	if c == nil || c.component == nil || expiry <= 0 || c.component.willDelayCenter == nil {
 		return false
@@ -607,6 +648,8 @@ func (c *Client) scheduleWillAtSessionExpiryTask(ctx context.Context, expiry tim
 		ClientID:             c.getID(),
 		ScheduledPublishTime: scheduledPublishTime,
 		OwnerToken:           ownerToken,
+		MessageID:            uuid.NewString(),
+		WillMessage:          session.PublishToWillMessage(c.willMessage.GetPublish(), c.willMessage.WillDelay),
 	}); err != nil {
 		logger.Logger.Error().
 			Err(err).
@@ -640,7 +683,9 @@ func (c *Client) scheduleLocalWillDelayFallback(willDelay time.Duration) bool {
 		publishContent = clonePublish(c.willMessage.GetPublish())
 	}
 	c.scheduleLifecycleTimerTask(willDelay, func(ctx context.Context) {
-		if !shouldExpireClosedClient(ctx, component.sessionCenter, clientID, ownerToken) {
+		if !shouldExpireClosedClient(ctx, component.sessionCenter, clientID, ownerToken, func() bool {
+			return hasLocalReplacementConnection(component, clientID, ownerToken)
+		}) {
 			return
 		}
 		if component.sessionCenter == nil {
@@ -698,13 +743,24 @@ func (c *Client) close() error {
 		if logger.Logger != nil {
 			logger.Logger.Info().Str("client", c.MetaString()).Msg("close client")
 		}
+		if c.connAckAccepted.Load() && c.component != nil && c.component.plugin != nil {
+			c.component.plugin.DoClientOffline(c.getID())
+		}
 		if c.cancel != nil {
 			c.cancel(errors.New("client closed"))
 		}
-		baseCtx := c.brokerLifecycleContext()
+		flushCtx, flushCancel := newShutdownPersistContext(10 * time.Second)
+		if c.component != nil && c.component.deliveryCursorStore != nil {
+			if err := c.flushDeliveryProgress(flushCtx, c.component.deliveryCursorStore); err != nil {
+				closeErr = errors.Join(closeErr, err)
+				logger.Logger.Error().Err(err).Str("client", c.getID()).Msg("commit acknowledged delivery prefix before close")
+			}
+		}
+		c.flushOutgoingProgressBeforeClose(flushCtx)
+		flushCancel()
 
-		if c.component != nil && c.component.sharedSubscriptionManager != nil && c.ID != "" {
-			offlineCtx, offlineCancel := context.WithTimeout(baseCtx, 3*time.Second)
+		if !c.ownerRevoked.Load() && c.component != nil && c.component.sharedSubscriptionManager != nil && c.ID != "" {
+			offlineCtx, offlineCancel := newShutdownPersistContext(3 * time.Second)
 			err := c.component.sharedSubscriptionManager.OnClientOffline(offlineCtx, c.getID())
 			offlineCancel()
 			if err != nil {
@@ -715,12 +771,23 @@ func (c *Client) close() error {
 		}
 
 		if c.component != nil && c.component.clientDeliveryEvent != nil && c.deliveryListenerID != "" && c.ID != "" {
-			listenerCtx, listenerCancel := context.WithTimeout(baseCtx, 3*time.Second)
+			listenerCtx, listenerCancel := newShutdownPersistContext(3 * time.Second)
 			_ = c.component.clientDeliveryEvent.DeleteListener(listenerCtx, c.ID, c.deliveryListenerID)
 			listenerCancel()
 			c.deliveryListenerID = ""
 		}
 
+		ctx, cancel := newShutdownPersistContext(10 * time.Second)
+		defer cancel()
+
+		c.cleanupKeepAlive(ctx)
+		if !c.ownerRevoked.Load() && c.hasSessionOwnership() {
+			c.persistUnfinishedMessagesToSession(ctx)
+			publishWillAtExpiry := c.handleWillOnClose(ctx)
+			c.scheduleSessionExpiryCleanup(publishWillAtExpiry)
+		}
+
+		// 关闭传输连接前完成 session center 的离线/过期写入即可；派生状态清理由后台尽力完成。
 		if c.conn != nil {
 			if err := c.conn.Close(); err != nil {
 				closeErr = err
@@ -729,16 +796,6 @@ func (c *Client) close() error {
 				}
 			}
 		}
-
-		var (
-			ctx, cancel = context.WithTimeout(baseCtx, 10*time.Second)
-		)
-		defer cancel()
-
-		c.persistUnfinishedMessagesToSession(ctx)
-		c.cleanupKeepAlive(ctx)
-		publishWillAtExpiry := c.handleWillOnClose(ctx)
-		c.scheduleSessionExpiryCleanup(publishWillAtExpiry)
 
 	})
 	return closeErr

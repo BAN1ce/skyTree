@@ -78,6 +78,50 @@ func WillMessageToProto(connectPacket *packets.Connect) *proto_session.WillMessa
 	return willMsg
 }
 
+// PublishToWillMessage 将运行时 Will Publish 转换为可持久化的完整快照。
+//
+// 返回值复制 payload、Correlation Data、User Properties 等可变字段，避免调用方后续
+// 修改原 Publish 时污染持久任务。willDelay 单独写入 WillDelayInterval，使 Session 已被
+// 清理后，Will Delay scanner 仍能仅依赖任务自身恢复完整 MQTT 5 Will。
+func PublishToWillMessage(publish *packets.Publish, willDelay time.Duration) *proto_session.WillMessage {
+	if publish == nil {
+		return nil
+	}
+	willMsg := &proto_session.WillMessage{
+		Topic:   publish.Topic,
+		Payload: append([]byte(nil), publish.Payload...),
+		Qos:     uint32(publish.QoS),
+		Retain:  publish.Retain,
+	}
+	if willDelay > 0 {
+		seconds := uint32(willDelay / time.Second)
+		willMsg.WillDelayInterval = &seconds
+	}
+	props := publish.Properties
+	if props == nil {
+		return willMsg
+	}
+	if props.ContentType != "" {
+		willMsg.ContentType = &props.ContentType
+	}
+	if props.ResponseTopic != "" {
+		willMsg.ResponseTopic = &props.ResponseTopic
+	}
+	willMsg.CorrelationData = append([]byte(nil), props.CorrelationData...)
+	if props.MessageExpiry != nil {
+		expiry := *props.MessageExpiry
+		willMsg.MessageExpiry = &expiry
+	}
+	if props.PayloadFormat != nil {
+		format := uint32(*props.PayloadFormat)
+		willMsg.PayloadFormat = &format
+	}
+	for _, user := range props.User {
+		willMsg.UserProperties = append(willMsg.UserProperties, &proto_session.UserProperty{Key: user.Key, Value: user.Value})
+	}
+	return willMsg
+}
+
 // ============================================================================
 // Proto 结构到 MQTT Packet 的转换函数
 // ============================================================================

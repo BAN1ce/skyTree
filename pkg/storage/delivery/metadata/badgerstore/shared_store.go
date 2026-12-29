@@ -148,6 +148,72 @@ func (s *LocalDeliveryQueueStore) QueryProcessingTasksBefore(
 	return nil, fmt.Errorf("unexpected response type %T", resp)
 }
 
+// ClaimShareGroupTask 在 Badger 状态机的单个写事务中绑定唯一共享订阅成员。
+// 返回 applied=false 时，调用方不得写入任何候选客户端的 delivery task。
+func (s *LocalDeliveryQueueStore) ClaimShareGroupTask(
+	ctx context.Context,
+	taskID uuid.UUID,
+	shareGroup string,
+	assignment sharedsubscription.TaskAssignment,
+) (*sharedsubscription.ShareGroupTask, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	raw, err := marshalUpdate(opClaimShareTask, claimShareTaskRequest{
+		TaskID: taskID.String(), ShareGroup: shareGroup, Assignment: assignment, NowNano: time.Now().UnixNano(),
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	result, err := s.sm.Update(raw)
+	if err != nil {
+		return nil, false, err
+	}
+	tasks, err := s.ReadAssignedShareGroupTasks(ctx, shareGroup, sharedDeliveryReadBatchSize)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, task := range tasks {
+		if task != nil && task.TaskID == taskID {
+			return task, result.Value == 1, nil
+		}
+	}
+	return nil, result.Value == 1, nil
+}
+
+// ReadAssignedShareGroupTasks 读取尚未完成、但已持久绑定成员的共享任务。
+// 该读取供 consumer 重启恢复使用，不会重新选择成员。
+func (s *LocalDeliveryQueueStore) ReadAssignedShareGroupTasks(ctx context.Context, shareGroup string, limit int) ([]*sharedsubscription.ShareGroupTask, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	resp, err := s.sm.Lookup(&readAssignedShareTasksQuery{ShareGroup: shareGroup, Limit: limit})
+	if err != nil || resp == nil {
+		return nil, err
+	}
+	tasks, ok := resp.([]*sharedsubscription.ShareGroupTask)
+	if !ok {
+		return nil, fmt.Errorf("unexpected response type %T", resp)
+	}
+	return tasks, nil
+}
+
+// CompleteAssignedShareGroupTask 严格校验状态和 assignee 后完成共享任务。
+// 同一 assignee 对 completed 任务的重复调用保持幂等，其他状态或成员不匹配返回错误。
+func (s *LocalDeliveryQueueStore) CompleteAssignedShareGroupTask(ctx context.Context, taskID uuid.UUID, shareGroup, clientID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	raw, err := marshalUpdate(opCompleteShareTask, completeShareTaskRequest{
+		TaskID: taskID.String(), ShareGroup: shareGroup, ClientID: clientID, NowNano: time.Now().UnixNano(),
+	})
+	if err != nil {
+		return err
+	}
+	_, err = s.sm.Update(raw)
+	return err
+}
+
 func (s *LocalDeliveryQueueStore) ReadShareGroupCursor(
 	ctx context.Context,
 	shareGroup string,
@@ -208,9 +274,8 @@ func (s *LocalDeliveryQueueStore) QueryShareGroupTaskByMessageID(
 	return nil, fmt.Errorf("unexpected response type %T", resp)
 }
 
-
 type deliveryTaskReader interface {
-	ReadDeliveryTasks(ctx context.Context, clientID string, lastTS time.Time, lastTaskID uuid.UUID, limit int) ([]*brokerstore.DeliveryTask, error)
+	ReadDeliveryTasks(ctx context.Context, request brokerstore.DeliveryReadRequest) ([]*brokerstore.DeliveryTask, error)
 }
 
 type sharedStatusUpdater interface {
@@ -322,7 +387,12 @@ func readUnackedSharedSubscriptionTasks(
 ) ([]*sharedsubscription.ShareGroupTask, error) {
 	out := make([]*sharedsubscription.ShareGroupTask, 0)
 	for {
-		tasks, err := reader.ReadDeliveryTasks(ctx, clientID, lastTS, lastTaskID, sharedDeliveryReadBatchSize)
+		tasks, err := reader.ReadDeliveryTasks(ctx, brokerstore.DeliveryReadRequest{
+			ClientID:    clientID,
+			AfterTS:     lastTS,
+			AfterTaskID: lastTaskID,
+			Limit:       sharedDeliveryReadBatchSize,
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -357,7 +427,12 @@ func checkDeliveryTaskExists(
 		lastTaskID uuid.UUID
 	)
 	for {
-		tasks, err := reader.ReadDeliveryTasks(ctx, clientID, lastTS, lastTaskID, sharedDeliveryReadBatchSize)
+		tasks, err := reader.ReadDeliveryTasks(ctx, brokerstore.DeliveryReadRequest{
+			ClientID:    clientID,
+			AfterTS:     lastTS,
+			AfterTaskID: lastTaskID,
+			Limit:       sharedDeliveryReadBatchSize,
+		})
 		if err != nil {
 			return false, err
 		}

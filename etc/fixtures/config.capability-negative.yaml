@@ -68,8 +68,8 @@ storage:
   badger:
     path: "./data/badger-capability-negative"
 
-server:
-  port: 9526
+openapi:
+  addr: ":9526"
 
 cluster:
   enable: false
@@ -94,7 +94,7 @@ plugins:
     enabled: true
   auth:
     enabled: false
-    auth:
+    packet:
       enabled: false
       http_endpoint: ""
       grpc_endpoint: ""

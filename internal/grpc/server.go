@@ -6,8 +6,10 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"github.com/BAN1ce/skyTree/internal/broker/delivery"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/BAN1ce/skyTree/config"
@@ -26,9 +28,12 @@ import (
 	"net"
 )
 
-var gracefulStopTimeout = 5 * time.Second
-
 type Server struct {
+	mu            sync.Mutex
+	closed        bool
+	closeOnce     sync.Once
+	closeErr      error
+	QueueWriter   *delivery.QueueWriter
 	server        *grpc.Server
 	addr          string
 	listener      net.Listener
@@ -40,9 +45,10 @@ type Server struct {
 	localNodeID   uint64
 	tlsConfig     config.TLS
 	allowInsecure bool
+	shutdownCfg   config.Shutdown
 }
 
-func NewServer(addr string, center *eventbus.EventCenter[*delivery_event.Notify], manager *client.Manager, subCenter subscription.Center, sessionCenter broker_session.Center, sharedManager func() *shared_manager.SharedSubscriptionManager, localNodeID uint64, tlsCfg config.TLS, allowInsecure bool) *Server {
+func NewServer(addr string, center *eventbus.EventCenter[*delivery_event.Notify], manager *client.Manager, subCenter subscription.Center, sessionCenter broker_session.Center, sharedManager func() *shared_manager.SharedSubscriptionManager, localNodeID uint64, tlsCfg config.TLS, allowInsecure bool, shutdownCfg config.Shutdown) *Server {
 	return &Server{
 		addr:          addr,
 		publish:       center,
@@ -53,6 +59,7 @@ func NewServer(addr string, center *eventbus.EventCenter[*delivery_event.Notify]
 		localNodeID:   localNodeID,
 		tlsConfig:     tlsCfg,
 		allowInsecure: allowInsecure,
+		shutdownCfg:   config.ShutdownWithDefaults(shutdownCfg),
 	}
 }
 
@@ -71,34 +78,50 @@ func (s *Server) Start(ctx context.Context) error {
 		err error
 	)
 
-	s.listener, err = net.Listen("tcp", s.addr)
+	clientDeliveryNotify.QueueWriter = s.QueueWriter
+	listener, err := net.Listen("tcp", s.addr)
 	if err != nil {
 		return err
 	}
 
 	grpcOptions, err := s.serverOptions()
 	if err != nil {
-		_ = s.listener.Close()
+		_ = listener.Close()
 		return err
 	}
-	s.server = grpc.NewServer(grpcOptions...)
+	server := grpc.NewServer(grpcOptions...)
 	healthServer := health.NewServer()
 	healthServer.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
 
-	nodepb.RegisterClientDeliveryNotifyServer(s.server, clientDeliveryNotify)
-	nodepb.RegisterClientCenterServer(s.server, NewServiceCloseClient(s.clientManager))
-	grpc_health_v1.RegisterHealthServer(s.server, healthServer)
+	nodepb.RegisterClientDeliveryNotifyServer(server, clientDeliveryNotify)
+	nodepb.RegisterClientCenterServer(server, NewServiceCloseClient(s.clientManager))
+	grpc_health_v1.RegisterHealthServer(server, healthServer)
+
+	// 服务注册完成后再发布，关闭先到时不得启动新的监听。
+	s.mu.Lock()
+	if s.closed || s.server != nil {
+		closed := s.closed
+		s.mu.Unlock()
+		server.Stop()
+		_ = listener.Close()
+		if closed {
+			return nil
+		}
+		return errors.New("gRPC server already started")
+	}
+	s.server, s.listener = server, listener
+	s.mu.Unlock()
 
 	serveErrCh := make(chan error, 1)
 	go func() {
-		serveErrCh <- s.server.Serve(s.listener)
+		serveErrCh <- server.Serve(listener)
 	}()
 
 	select {
 	case <-ctx.Done():
-		return s.Close()
+		return s.Close(ctx)
 	case serveErr := <-serveErrCh:
-		if serveErr == nil || errors.Is(serveErr, net.ErrClosed) {
+		if serveErr == nil || errors.Is(serveErr, grpc.ErrServerStopped) || errors.Is(serveErr, net.ErrClosed) {
 			return nil
 		}
 		return serveErr
@@ -109,21 +132,39 @@ func (s *Server) Name() string {
 	return "grpc"
 }
 
-func (s *Server) Close() error {
+func (s *Server) Close(ctx context.Context) error {
 	if s == nil {
 		return nil
 	}
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		s.mu.Unlock()
+		s.closeErr = s.shutdown(ctx)
+	})
+	// 取消只属于当次调用，不能让后续正常关闭也返回 context.Canceled。
+	if s.closeErr != nil || s.listener == nil {
+		return s.closeErr
+	}
+	return ctx.Err()
+}
+
+func (s *Server) shutdown(ctx context.Context) error {
 	if s.server != nil {
 		stopped := make(chan struct{})
 		go func() {
 			s.server.GracefulStop()
 			close(stopped)
 		}()
-		timer := time.NewTimer(gracefulStopTimeout)
+		stopBudget := config.Budget(ctx, s.shutdownCfg.GRPCStop)
+		timer := time.NewTimer(stopBudget)
 		defer timer.Stop()
 		select {
 		case <-stopped:
 		case <-timer.C:
+			s.server.Stop()
+			<-stopped
+		case <-ctx.Done():
 			s.server.Stop()
 			<-stopped
 		}
@@ -135,7 +176,6 @@ func (s *Server) Close() error {
 		return err
 	}
 	return nil
-
 }
 
 func (s *Server) serverOptions() ([]grpc.ServerOption, error) {

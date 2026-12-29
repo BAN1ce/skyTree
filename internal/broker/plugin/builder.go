@@ -1,6 +1,8 @@
 package plugin
 
-import "github.com/BAN1ce/skyTree/config"
+import (
+	"github.com/BAN1ce/skyTree/config"
+)
 
 // Builder 插件构建器
 // 提供便捷的插件注册方法
@@ -45,19 +47,18 @@ func (b *Builder) AddMetric() *Builder {
 	return b
 }
 
-// AddAuth 添加认证插件
-func (b *Builder) AddAuth() *Builder {
-	authPlugin := NewAuthPlugin()
-
+// AddAuth 添加 CONNECT 认证插件
+func (b *Builder) AddAuth(authCfg config.AuthPlugin) error {
+	authPlugin, err := NewAuthPlugin(authCfg)
+	if err != nil {
+		return err
+	}
 	b.plugins.OnReceivedConnect = append(b.plugins.OnReceivedConnect, authPlugin.OnReceivedConnect)
-	b.plugins.OnSubscribe = append(b.plugins.OnSubscribe, authPlugin.OnSubscribe)
-	b.plugins.OnReceivedPublish = append(b.plugins.OnReceivedPublish, authPlugin.OnReceivedPublish)
-
-	return b
+	return nil
 }
 
-// AddAuthPacket 添加AUTH报文处理插件
-func (b *Builder) AddAuthPacket(authCfg config.AuthConfig) *Builder {
+// AddAuthPacket 添加 AUTH 报文处理插件
+func (b *Builder) AddAuthPacket(authCfg config.AuthPacketConfig) *Builder {
 	authPacketPlugin := NewAuthPacketPlugin(authCfg)
 	if authPacketPlugin != nil {
 		b.plugins.OnReceivedAuth = append(b.plugins.OnReceivedAuth, authPacketPlugin.OnReceivedAuth)

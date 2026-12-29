@@ -11,9 +11,11 @@ import (
 )
 
 const (
-	MembershipStatusAlreadyJoined = "already_joined"
-	MembershipStatusJoined        = "joined"
-	MembershipStatusFailed        = "failed"
+	MembershipStatusAlreadyJoined  = "already_joined"
+	MembershipStatusJoined         = "joined"
+	MembershipStatusAlreadyRemoved = "already_removed"
+	MembershipStatusRemoved        = "removed"
+	MembershipStatusFailed         = "failed"
 )
 
 type MembershipResult struct {
@@ -52,6 +54,12 @@ type membershipNodeHost interface {
 		target string,
 		configChangeID uint64,
 	) error
+	SyncRequestDeleteNode(
+		ctx context.Context,
+		clusterID uint64,
+		nodeID uint64,
+		configChangeID uint64,
+	) error
 }
 
 type MembershipManager struct {
@@ -68,7 +76,7 @@ func NewMembershipManager(cluster *Cluster, timeout time.Duration) *MembershipMa
 	return &MembershipManager{
 		node:        node,
 		timeout:     membershipTimeout(timeout),
-		descriptors: SystemClusterDescriptors(),
+		descriptors: cluster.Descriptors(),
 	}
 }
 
@@ -93,15 +101,56 @@ func (m *MembershipManager) AddNode(ctx context.Context, nodeID uint64, target s
 		Groups: []MembershipGroupResult{},
 	}
 	var joinedErr error
+	var newlyJoined []ClusterDescriptor
 	for _, descriptor := range m.clusterDescriptors() {
 		groupResult, err := m.addNodeToGroup(ctx, descriptor, nodeID, target)
 		result.Groups = append(result.Groups, groupResult)
 		if err != nil {
 			joinedErr = errors.Join(joinedErr, err)
+			continue
+		}
+		if groupResult.Status == MembershipStatusJoined {
+			newlyJoined = append(newlyJoined, descriptor)
 		}
 	}
 	if joinedErr != nil {
-		return result, joinedErr
+		rollbackErr := m.rollbackAddedNodes(ctx, newlyJoined, nodeID)
+		return result, errors.Join(joinedErr, rollbackErr)
+	}
+	return result, nil
+}
+
+func (m *MembershipManager) RemoveNode(ctx context.Context, nodeID uint64) (*MembershipResult, error) {
+	if nodeID == 0 {
+		return nil, errors.New("node id must be greater than 0")
+	}
+	if m == nil || m.node == nil {
+		return nil, errors.New("raft membership manager is unavailable")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	result := &MembershipResult{
+		NodeID: nodeID,
+		Groups: []MembershipGroupResult{},
+	}
+	var removedErr error
+	var removed []membershipRestore
+	for _, descriptor := range m.clusterDescriptors() {
+		groupResult, target, err := m.removeNodeFromGroup(ctx, descriptor, nodeID)
+		result.Groups = append(result.Groups, groupResult)
+		if err != nil {
+			removedErr = errors.Join(removedErr, err)
+			continue
+		}
+		if groupResult.Status == MembershipStatusRemoved && target != "" {
+			removed = append(removed, membershipRestore{descriptor: descriptor, target: target})
+		}
+	}
+	if removedErr != nil {
+		restoreErr := m.restoreRemovedNodes(ctx, removed, nodeID)
+		return result, errors.Join(removedErr, restoreErr)
 	}
 	return result, nil
 }
@@ -131,6 +180,99 @@ func (m *MembershipManager) ListMembership(ctx context.Context) (*MembershipSnap
 		})
 	}
 	return snapshot, nil
+}
+
+type membershipRestore struct {
+	descriptor ClusterDescriptor
+	target     string
+}
+
+// rollbackAddedNodes undoes groups that already reported Joined when a later
+// group in the same AddNode call failed. Dragonboat membership changes are per
+// Raft group and are not atomic across session, subscription, keystore, and
+// will-delay. Without this compensating delete, a failed add would leave the
+// node present in some system groups and absent in others.
+func (m *MembershipManager) rollbackAddedNodes(ctx context.Context, groups []ClusterDescriptor, nodeID uint64) error {
+	var rollbackErr error
+	for _, descriptor := range groups {
+		membership, err := m.getMembership(ctx, descriptor.ClusterID)
+		if err != nil {
+			rollbackErr = errors.Join(rollbackErr, fmt.Errorf("rollback read membership for cluster %d: %w", descriptor.ClusterID, err))
+			continue
+		}
+		if !membershipContainsNode(membership, nodeID) {
+			continue
+		}
+		deleteCtx, cancel := context.WithTimeout(ctx, membershipTimeout(m.timeout))
+		err = m.node.SyncRequestDeleteNode(deleteCtx, descriptor.ClusterID, nodeID, membership.ConfigChangeID)
+		cancel()
+		if err != nil {
+			rollbackErr = errors.Join(rollbackErr, fmt.Errorf("rollback remove node from cluster %d: %w", descriptor.ClusterID, err))
+		}
+	}
+	return rollbackErr
+}
+
+// restoreRemovedNodes re-adds groups that already reported Removed when a later
+// group in the same RemoveNode call failed. The target is the address recorded
+// before the successful delete, so the compensating add is the inverse of that
+// delete, not a guessed address.
+func (m *MembershipManager) restoreRemovedNodes(ctx context.Context, groups []membershipRestore, nodeID uint64) error {
+	var restoreErr error
+	for _, item := range groups {
+		membership, err := m.getMembership(ctx, item.descriptor.ClusterID)
+		if err != nil {
+			restoreErr = errors.Join(restoreErr, fmt.Errorf("restore read membership for cluster %d: %w", item.descriptor.ClusterID, err))
+			continue
+		}
+		if membershipContainsNode(membership, nodeID) {
+			continue
+		}
+		addCtx, cancel := context.WithTimeout(ctx, membershipTimeout(m.timeout))
+		err = m.node.SyncRequestAddNode(addCtx, item.descriptor.ClusterID, nodeID, item.target, membership.ConfigChangeID)
+		cancel()
+		if err != nil {
+			restoreErr = errors.Join(restoreErr, fmt.Errorf("restore add node to cluster %d: %w", item.descriptor.ClusterID, err))
+		}
+	}
+	return restoreErr
+}
+
+func (m *MembershipManager) removeNodeFromGroup(
+	ctx context.Context,
+	descriptor ClusterDescriptor,
+	nodeID uint64,
+) (MembershipGroupResult, string, error) {
+	group := MembershipGroupResult{
+		ClusterID:   descriptor.ClusterID,
+		ClusterName: descriptor.Name,
+	}
+	membership, err := m.getMembership(ctx, descriptor.ClusterID)
+	if err != nil {
+		group.Status = MembershipStatusFailed
+		group.Error = "read raft membership failed"
+		return group, "", fmt.Errorf("read raft membership: %w", err)
+	}
+	if !membershipContainsNode(membership, nodeID) {
+		group.Status = MembershipStatusAlreadyRemoved
+		return group, "", nil
+	}
+	target := membershipNodeTarget(membership, nodeID)
+
+	deleteCtx, cancel := context.WithTimeout(ctx, membershipTimeout(m.timeout))
+	defer cancel()
+	if err := m.node.SyncRequestDeleteNode(
+		deleteCtx,
+		descriptor.ClusterID,
+		nodeID,
+		membership.ConfigChangeID,
+	); err != nil {
+		group.Status = MembershipStatusFailed
+		group.Error = "remove raft node failed"
+		return group, target, fmt.Errorf("remove raft node: %w", err)
+	}
+	group.Status = MembershipStatusRemoved
+	return group, target, nil
 }
 
 func (m *MembershipManager) addNodeToGroup(
@@ -198,6 +340,22 @@ func membershipTimeout(timeout time.Duration) time.Duration {
 		return timeout
 	}
 	return 5 * time.Second
+}
+
+func membershipNodeTarget(membership *dragonboat.Membership, nodeID uint64) string {
+	if membership == nil {
+		return ""
+	}
+	if target, ok := membership.Nodes[nodeID]; ok {
+		return target
+	}
+	if target, ok := membership.Observers[nodeID]; ok {
+		return target
+	}
+	if target, ok := membership.Witnesses[nodeID]; ok {
+		return target
+	}
+	return ""
 }
 
 func membershipContainsNode(membership *dragonboat.Membership, nodeID uint64) bool {

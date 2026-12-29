@@ -43,7 +43,8 @@ type Component struct {
 
 	clientDeliveryEvent delivery_notify.ClientDeliveryEvent
 
-	sessionCenter session.Center
+	sessionCenter                 session.Center
+	expiredSessionCleanupNotifier func()
 
 	retain *retain.Store
 
@@ -104,6 +105,14 @@ func WithKeepAliveTracker(tracker *clientalive.Tracker) ComponentOption {
 func WithSessionCenter(center session.Center) ComponentOption {
 	return func(component *Component) {
 		component.sessionCenter = center
+	}
+}
+
+// WithExpiredSessionCleanupNotifier 注入本地 Session 过期后的 cleanup worker 唤醒函数。
+// client 只负责提交 durable job，不直接操作 subscription 或 delivery 存储。
+func WithExpiredSessionCleanupNotifier(notify func()) ComponentOption {
+	return func(component *Component) {
+		component.expiredSessionCleanupNotifier = notify
 	}
 }
 

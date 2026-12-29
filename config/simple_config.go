@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -75,10 +76,17 @@ func ApplyEnvOverrides(cfg *AppConfig) error {
 
 	var err error
 
-	if cfg.Server.Port, err = envInt("SERVER_PORT", cfg.Server.Port); err != nil {
+	if cfg.OpenAPI.Enabled, err = envBool("OPENAPI_ENABLED", cfg.OpenAPI.Enabled); err != nil {
 		return err
 	}
+	cfg.OpenAPI.Addr = envString("OPENAPI_ADDR", cfg.OpenAPI.Addr)
 	if cfg.Broker.Listen, err = envStringSlice("BROKER_LISTENERS", cfg.Broker.Listen); err != nil {
+		return err
+	}
+	if cfg.Broker.ConnectionEstablishmentTimeout, err = envDuration("BROKER_CONNECTION_ESTABLISHMENT_TIMEOUT", cfg.Broker.ConnectionEstablishmentTimeout); err != nil {
+		return err
+	}
+	if cfg.Broker.MaxConnections, err = envInt("BROKER_MAX_CONNECTIONS", cfg.Broker.MaxConnections); err != nil {
 		return err
 	}
 
@@ -89,9 +97,9 @@ func ApplyEnvOverrides(cfg *AppConfig) error {
 	cfg.Broker.TLS.KeyFile = envString("BROKER_TLS_KEY_FILE", cfg.Broker.TLS.KeyFile)
 	cfg.Broker.TLS.CAFile = envString("BROKER_TLS_CA_FILE", cfg.Broker.TLS.CAFile)
 
-	cfg.Server.TLS.CertFile = envString("SERVER_TLS_CERT_FILE", cfg.Server.TLS.CertFile)
-	cfg.Server.TLS.KeyFile = envString("SERVER_TLS_KEY_FILE", cfg.Server.TLS.KeyFile)
-	cfg.Server.TLS.CAFile = envString("SERVER_TLS_CA_FILE", cfg.Server.TLS.CAFile)
+	cfg.OpenAPI.TLS.CertFile = envString("OPENAPI_TLS_CERT_FILE", cfg.OpenAPI.TLS.CertFile)
+	cfg.OpenAPI.TLS.KeyFile = envString("OPENAPI_TLS_KEY_FILE", cfg.OpenAPI.TLS.KeyFile)
+	cfg.OpenAPI.TLS.CAFile = envString("OPENAPI_TLS_CA_FILE", cfg.OpenAPI.TLS.CAFile)
 
 	if cfg.Cluster.Enable, err = envBool("CLUSTER_ENABLE", cfg.Cluster.Enable); err != nil {
 		return err
@@ -144,6 +152,18 @@ func envInt(name string, current int) (int, error) {
 		return current, nil
 	}
 	parsed, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil {
+		return current, fmt.Errorf("%s: %w", name, err)
+	}
+	return parsed, nil
+}
+
+func envDuration(name string, current time.Duration) (time.Duration, error) {
+	value, ok := os.LookupEnv(name)
+	if !ok {
+		return current, nil
+	}
+	parsed, err := time.ParseDuration(strings.TrimSpace(value))
 	if err != nil {
 		return current, fmt.Errorf("%s: %w", name, err)
 	}

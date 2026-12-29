@@ -93,14 +93,20 @@ func (s *WALStore) Save(commitIndex uint64, ents []raftpb.Entry) error {
 		return err
 	}
 	s.hs = hs
-	return s.w.Sync()
+	// etcd WAL.Save 对非空 entries 已通过 raft.MustSync 同步落盘。
+	if len(ents) == 0 {
+		return s.w.Sync()
+	}
+	return nil
 }
 
 func (s *WALStore) SaveSnapshot(meta SnapshotMeta) error {
 	if s.w == nil {
 		return errEmptyWAL
 	}
-	if err := s.w.SaveSnapshot(walpb.Snapshot{Index: meta.Index, Term: meta.Term}); err != nil {
+	// 单机状态机只有本地成员 1，与 Save 写入的 HardState.Vote 一致。
+	snap := walpb.Snapshot{Index: meta.Index, Term: meta.Term, ConfState: &raftpb.ConfState{Voters: []uint64{1}}}
+	if err := s.w.SaveSnapshot(snap); err != nil {
 		return err
 	}
 	return s.w.Sync()

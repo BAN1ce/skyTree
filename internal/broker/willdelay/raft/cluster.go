@@ -11,7 +11,9 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Cluster proxies will-delay operations to the Raft-backed state machine.
+// Cluster 是 will delay Center 的 Raft 代理实现。
+//
+// 它只封装请求和读写路径，任务状态由集群状态机维护。
 type Cluster struct {
 	client      cluster.Client
 	localNodeID uint64
@@ -20,7 +22,7 @@ type Cluster struct {
 var _ willdelay.Center = (*Cluster)(nil)
 var _ willdelay.OwnerTaskDeleter = (*Cluster)(nil)
 
-// NewCluster creates a new Raft-backed will-delay center.
+// NewCluster 创建 Raft 版 will delay center。
 func NewCluster(localNodeID uint64, client cluster.Client) *Cluster {
 	return &Cluster{
 		client:      client,
@@ -45,6 +47,19 @@ func (c *Cluster) AddTask(ctx context.Context, task *proto_will_delay.WillDelayT
 
 	_, err = c.client.Write(ctx, data)
 	return err
+}
+
+// HasTask 与 DeleteTask 覆盖相同的 clientID 和全部 owner。
+func (c *Cluster) HasTask(ctx context.Context, clientID string) (bool, error) {
+	result, err := c.client.Read(ctx, state.HasTaskQuery{ClientID: clientID})
+	if err != nil {
+		return false, err
+	}
+	pending, ok := result.(bool)
+	if !ok {
+		return false, fmt.Errorf("unexpected will task lookup result %T", result)
+	}
+	return pending, nil
 }
 
 // DeleteTask deletes all will-delay tasks for a client.

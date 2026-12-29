@@ -61,7 +61,13 @@ type Cassandra struct {
 	ConnectTimeout time.Duration `yaml:"connect_timeout" env:"STORAGE_CASSANDRA_CONNECT_TIMEOUT" env-default:"3s"`
 	NumConns       int           `yaml:"num_conns" env:"STORAGE_CASSANDRA_NUM_CONNS" env-default:"2"`
 
-	AutoCreateTable bool `yaml:"auto_create_table" env:"STORAGE_CASSANDRA_AUTO_CREATE_TABLE" env-default:"true"`
+	// RaftQueue requires a dedicated fresh v5 keyspace and matching Raft storage.
+	RaftQueue bool `yaml:"raft_queue"`
+	// InlineQoS1 is opt-in after every cluster member supports inline delivery tasks.
+	InlineQoS1 bool `yaml:"inline_qos1"`
+	// ConditionalWriteLimit 限制单个元数据存储并行的条件写。零值沿用连接数。
+	ConditionalWriteLimit int  `yaml:"conditional_write_limit"`
+	AutoCreateTable       bool `yaml:"auto_create_table" env:"STORAGE_CASSANDRA_AUTO_CREATE_TABLE" env-default:"true"`
 }
 
 type Badger struct {

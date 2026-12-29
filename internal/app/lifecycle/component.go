@@ -10,7 +10,7 @@ const DefaultCriticalStartupGrace = 500 * time.Millisecond
 // Component 表示可由 App 生命周期统一托管的运行组件。
 type Component interface {
 	Start(ctx context.Context) error
-	Close() error
+	Close(ctx context.Context) error
 	Name() string
 }
 

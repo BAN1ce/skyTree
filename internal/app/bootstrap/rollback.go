@@ -1,9 +1,29 @@
 package bootstrap
 
 import (
+	"context"
 	"errors"
 	"io"
 )
+
+type contextCloser interface {
+	Close(context.Context) error
+}
+
+type ioCloserAdapter struct {
+	closer contextCloser
+}
+
+func (a ioCloserAdapter) Close() error {
+	return a.closer.Close(context.Background())
+}
+
+func asIOCloser(closer contextCloser) io.Closer {
+	if closer == nil {
+		return nil
+	}
+	return ioCloserAdapter{closer: closer}
+}
 
 // rollbackStack 保存构建阶段已创建资源，用于失败时按反向顺序回滚。
 type rollbackStack struct {

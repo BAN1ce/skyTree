@@ -13,7 +13,9 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// LocalWALCenter stores will-delay state in a single-node WAL and snapshots.
+// LocalWALCenter 是 will delay Center 的单节点 WAL 持久化实现。
+//
+// 它通过共享状态机 apply 写请求，并通过 snapshot 降低重启 replay 成本。
 type LocalWALCenter struct {
 	engine *walsm.Engine
 }
@@ -21,7 +23,7 @@ type LocalWALCenter struct {
 var _ willdelay.Center = (*LocalWALCenter)(nil)
 var _ willdelay.OwnerTaskDeleter = (*LocalWALCenter)(nil)
 
-// NewLocalWALCenter creates a single-node persistent will-delay center.
+// NewLocalWALCenter 创建单节点持久化 will delay center。
 func NewLocalWALCenter(
 	baseDir string,
 	snapshotInterval time.Duration,

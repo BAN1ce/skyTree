@@ -11,6 +11,7 @@ import (
 	subcenter "github.com/BAN1ce/skyTree/internal/broker/subcenter/memory"
 	broker_sub "github.com/BAN1ce/skyTree/pkg/brokerapi/subscription"
 	packets "github.com/BAN1ce/skyTree/pkg/mqtt5"
+	"github.com/BAN1ce/skyTree/proto/proto_session"
 	proto "github.com/BAN1ce/skyTree/proto/proto_topic"
 )
 
@@ -18,10 +19,12 @@ func TestSubCenterRouter_MultiMatch_SubIDsAggregated(t *testing.T) {
 	// Verify that overlapping subscriptions do not collapse into a single SubOption in V2 routing.
 	ctx := context.Background()
 	var sc broker_sub.Center = subcenter.NewMemorySubCenter()
+	activateRouterClient(t, ctx, sc, "c1", 11)
 
 	// client subscribes two overlapping filters with different SubscriptionIdentifier.
 	_, err := sc.CreateSub(ctx, &proto.SubRequest{
-		ClientID: "c1",
+		ClientID:   "c1",
+		OwnerToken: "owner-c1", StateEpoch: 11,
 		Topics: []*proto.SubOption{
 			{Topic: "a/#", QoS: 0, SubscriptionIdentifier: 1},
 			{Topic: "a/b", QoS: 1, SubscriptionIdentifier: 2},
@@ -42,6 +45,9 @@ func TestSubCenterRouter_MultiMatch_SubIDsAggregated(t *testing.T) {
 	if res.Plans[0].ClientID != "c1" {
 		t.Fatalf("expected client c1, got %q", res.Plans[0].ClientID)
 	}
+	if res.Plans[0].StateEpoch != 11 {
+		t.Fatalf("expected state epoch 11, got %d", res.Plans[0].StateEpoch)
+	}
 	if res.Plans[0].DeliveryQoS != 1 {
 		t.Fatalf("expected max QoS 1, got %d", res.Plans[0].DeliveryQoS)
 	}
@@ -58,9 +64,11 @@ func TestSubCenterRouter_MultiMatch_SubIDsAggregated(t *testing.T) {
 func TestSubCenterRouter_SharedAndNormal_ProducesPlanAndShareTask(t *testing.T) {
 	ctx := context.Background()
 	var sc broker_sub.Center = subcenter.NewMemorySubCenter()
+	activateRouterClient(t, ctx, sc, "c1", 12)
 
 	_, err := sc.CreateSub(ctx, &proto.SubRequest{
-		ClientID: "c1",
+		ClientID:   "c1",
+		OwnerToken: "owner-c1", StateEpoch: 12,
 		Topics: []*proto.SubOption{
 			{Topic: "a", QoS: 1, SubscriptionIdentifier: 11},
 			{Topic: "$share/g/a", QoS: 1, SubscriptionIdentifier: 22},
@@ -120,9 +128,11 @@ func TestSubCenterRouter_SharedAndNormal_ProducesPlanAndShareTask(t *testing.T) 
 func TestSubCenterRouter_NoLocalFiltersOnlySelfMatches(t *testing.T) {
 	ctx := context.Background()
 	var sc broker_sub.Center = subcenter.NewMemorySubCenter()
+	activateRouterClient(t, ctx, sc, "c1", 13)
 
 	_, err := sc.CreateSub(ctx, &proto.SubRequest{
-		ClientID: "c1",
+		ClientID:   "c1",
+		OwnerToken: "owner-c1", StateEpoch: 13,
 		Topics: []*proto.SubOption{
 			{Topic: "a/#", QoS: 2, NoLocal: true, SubscriptionIdentifier: 10},
 			{Topic: "a/b", QoS: 1, NoLocal: false, SubscriptionIdentifier: 20},
@@ -162,9 +172,11 @@ func TestSubCenterRouter_NoLocalFiltersOnlySelfMatches(t *testing.T) {
 func TestSubCenterRouter_NoLocalDropsPlanWhenAllSelfMatchesFiltered(t *testing.T) {
 	ctx := context.Background()
 	var sc broker_sub.Center = subcenter.NewMemorySubCenter()
+	activateRouterClient(t, ctx, sc, "c1", 14)
 
 	_, err := sc.CreateSub(ctx, &proto.SubRequest{
-		ClientID: "c1",
+		ClientID:   "c1",
+		OwnerToken: "owner-c1", StateEpoch: 14,
 		Topics: []*proto.SubOption{
 			{Topic: "a/#", QoS: 1, NoLocal: true, SubscriptionIdentifier: 10},
 		},
@@ -197,8 +209,10 @@ func TestSubCenterRouter_ReturnsErrorWhenPlanMarshalFails(t *testing.T) {
 
 	ctx := context.Background()
 	var sc broker_sub.Center = subcenter.NewMemorySubCenter()
+	activateRouterClient(t, ctx, sc, "c1", 15)
 	_, err := sc.CreateSub(ctx, &proto.SubRequest{
-		ClientID: "c1",
+		ClientID:   "c1",
+		OwnerToken: "owner-c1", StateEpoch: 15,
 		Topics: []*proto.SubOption{
 			{Topic: "a/#", QoS: 1, SubscriptionIdentifier: 10},
 		},
@@ -228,8 +242,10 @@ func TestSubCenterRouter_ReturnsErrorWhenShareTaskMarshalFails(t *testing.T) {
 
 	ctx := context.Background()
 	var sc broker_sub.Center = subcenter.NewMemorySubCenter()
+	activateRouterClient(t, ctx, sc, "c1", 16)
 	_, err := sc.CreateSub(ctx, &proto.SubRequest{
-		ClientID: "c1",
+		ClientID:   "c1",
+		OwnerToken: "owner-c1", StateEpoch: 16,
 		Topics: []*proto.SubOption{
 			{Topic: "$share/g/a/#", QoS: 1, SubscriptionIdentifier: 22},
 		},
@@ -245,5 +261,22 @@ func TestSubCenterRouter_ReturnsErrorWhenShareTaskMarshalFails(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "share_group=g") || !strings.Contains(err.Error(), "topic=a/b") {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func activateRouterClient(t *testing.T, ctx context.Context, center broker_sub.Center, clientID string, epoch uint64) {
+	t.Helper()
+	resp, err := center.ApplyClientStateTransition(ctx, &proto.ApplyClientStateTransitionRequest{
+		Transition: &proto_session.ClientStateTransition{
+			TransitionID: "activate-" + clientID,
+			ClientID:     clientID,
+			Kind:         proto_session.ClientStateTransitionKind_CLIENT_STATE_TRANSITION_ACTIVATE,
+			ToEpoch:      epoch,
+			OwnerToken:   "owner-" + clientID,
+			CreatedAtUnixNano: 1,
+		},
+	})
+	if err != nil || resp.GetStatus() != proto.ClientStateTransitionApplyStatus_CLIENT_STATE_TRANSITION_APPLIED {
+		t.Fatalf("activate router client: response=%v err=%v", resp, err)
 	}
 }

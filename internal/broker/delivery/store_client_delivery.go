@@ -33,6 +33,11 @@ func (s *ClientDeliveryTaskStore) SavePublishMessage(ctx context.Context, ts tim
 	if publish == nil {
 		return uuid.Nil, fmt.Errorf("publish is nil")
 	}
+	msg := newStoredPublish(ts, publisherClientID, publish, messageID)
+	return s.persistence.SaveMessagePayload(ctx, ts, publish.Topic, publisherClientID, msg)
+}
+
+func newStoredPublish(ts time.Time, publisherClientID string, publish *packets.Publish, messageID uuid.UUID) *brokerpublish.Message {
 	createdNano := ts.UnixNano()
 	// MQTT5 §3.3.2.3.3：在入库时把"剩余秒数"换算成绝对的过期时刻，
 	// 之后无论重启、跨节点、重传都只看 ExpiredTime，避免重复减算被延长。
@@ -55,7 +60,7 @@ func (s *ClientDeliveryTaskStore) SavePublishMessage(ctx context.Context, ts tim
 		msg.MessageID = messageID
 	}
 	msg.SetPublish(clonePublishForStorage(publish))
-	return s.persistence.SaveMessagePayload(ctx, ts, publish.Topic, publisherClientID, msg)
+	return msg
 }
 
 func clonePublishForStorage(publish *packets.Publish) *packets.Publish {
@@ -89,11 +94,22 @@ func clonePtr[T any](value *T) *T {
 	return &cloned
 }
 
-func (s *ClientDeliveryTaskStore) AppendClientTask(ctx context.Context, ts time.Time, clientID string, messageID uuid.UUID, plan ClientPlan) (uuid.UUID, bool, error) {
+// AppendClientTask 将路由计划中的 StateEpoch 原样写入 task，并返回明确的原子入队结果。
+//
+// 调用方收到 Stale 后必须丢弃旧计划，不能把它自动重试到新的 StateEpoch。
+func (s *ClientDeliveryTaskStore) AppendClientTask(
+	ctx context.Context,
+	ts time.Time,
+	clientID string,
+	messageID uuid.UUID,
+	plan ClientPlan,
+) (uuid.UUID, store.DeliveryAppendStatus, error) {
 	task := store.DeliveryTask{
+		InlinePayload:     plan.InlinePayload,
 		TS:                ts,
 		ClientID:          clientID,
 		MessageID:         messageID,
+		StateEpoch:        plan.StateEpoch,
 		DeliveryQoS:       plan.DeliveryQoS,
 		SubscriptionIDs:   subscriptionIDsFromJSON(plan.SubscriptionIDsJSON),
 		NoLocal:           plan.WinnerNoLocal,
@@ -102,10 +118,6 @@ func (s *ClientDeliveryTaskStore) AppendClientTask(ctx context.Context, ts time.
 		SharedTaskID:      plan.SharedTaskID,
 	}
 	return s.persistence.AppendDeliveryTask(ctx, task)
-}
-
-func (s *ClientDeliveryTaskStore) ClientTaskExists(ctx context.Context, clientID string, messageID uuid.UUID) (bool, error) {
-	return s.persistence.DeliveryTaskExists(ctx, clientID, messageID)
 }
 
 func subscriptionIDsFromJSON(raw string) []int32 {

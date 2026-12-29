@@ -101,6 +101,11 @@ func (i *InnerHandler) validateInboundPacketState(cp *packets.ControlPacket) err
 	if !isClientToServerPacket(cp.FixedHeader.Type) {
 		return i.failProtocol(fmt.Sprintf("%s is not valid from client to server", packets.PacketTypeName(cp.FixedHeader.Type)))
 	}
+	if cp.FixedHeader.Type != packets.CONNECT && cp.FixedHeader.Type != packets.DISCONNECT {
+		if i.client.enhancedAuthState != enhancedAuthAuthenticating && !i.client.connAckAccepted.Load() {
+			return i.failProtocol("session is not established")
+		}
+	}
 	return nil
 }
 
@@ -154,11 +159,15 @@ func (i *InnerHandler) dispatchInboundPacket(ctx context.Context, cp *packets.Co
 		return i.handleAuth(ctx, p)
 
 	default:
-
 		metric.RecordMQTTReceivedPacket(99)
-		logger.Logger.Error().Str("client", client.metaString()).Msg("handle packet error")
+		logger.Logger.Error().
+			Str("client", client.metaString()).
+			Msg("unsupported inbound MQTT packet content")
+		return i.failProtocolWithCode(
+			packets.DisconnectProtocolError,
+			fmt.Sprintf("unsupported inbound MQTT packet content %T", cp.Content),
+		)
 	}
-	return nil
 }
 
 // failProtocol 在协议错误时发送 DISCONNECT 并关闭连接。

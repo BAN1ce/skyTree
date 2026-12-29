@@ -10,10 +10,28 @@ import (
 	raft2 "github.com/BAN1ce/skyTree/pkg/cluster/raft"
 	"github.com/BAN1ce/skyTree/pkg/storage/delivery/combined"
 	messagepayload_badger "github.com/BAN1ce/skyTree/pkg/storage/delivery/messagepayload/badger"
-	messagepayload_scyllastore "github.com/BAN1ce/skyTree/pkg/storage/delivery/messagepayload/scyllastore"
+	messagepayload_cqlstore "github.com/BAN1ce/skyTree/pkg/storage/delivery/messagepayload/cqlstore"
 	metadata_badgerstore "github.com/BAN1ce/skyTree/pkg/storage/delivery/metadata/badgerstore"
 	metadata_scyllastore "github.com/BAN1ce/skyTree/pkg/storage/delivery/metadata/scyllastore"
 )
+
+// 同一空库只允许一个初始成员执行 DDL。不能随 Raft 选主变化切换建表者，
+// 否则两个协调节点可能给同名表分配不同的 ID。已有库不依赖该节点在线。
+func schemaInitializer(c config.Cluster) uint64 {
+	var first uint64
+	for id := range c.Member {
+		if id > 0 && (first == 0 || id < first) {
+			first = id
+		}
+	}
+	return first
+}
+
+func waitForInitializer(cfg config.AppConfig, cluster *raft2.Cluster) bool {
+	// 独立的 schema 管理入口没有运行中的 Raft 集群。
+	return cluster != nil && cfg.Cluster.Enable && cfg.Storage.Cassandra.AutoCreateTable &&
+		cfg.Cluster.LocalNodeID != schemaInitializer(cfg.Cluster)
+}
 
 func BuildMessagePayloadStore(cfg config.AppConfig, cluster *raft2.Cluster) (brokerstore.MessagePayloadStore, error) {
 	return BuildMessagePayloadStoreWithContext(context.Background(), cfg, cluster)
@@ -23,7 +41,9 @@ func BuildMessagePayloadStoreWithContext(ctx context.Context, cfg config.AppConf
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	_ = cluster
+	if cfg.Storage.Cassandra.RaftQueue && !cfg.Cluster.Enable {
+		return nil, fmt.Errorf("raft_queue requires cluster mode")
+	}
 	spec, err := cfg.ResolveClientDeliverySpec()
 	if err != nil {
 		return nil, err
@@ -31,7 +51,10 @@ func BuildMessagePayloadStoreWithContext(ctx context.Context, cfg config.AppConf
 	ttl := messagePayloadTTL(cfg)
 	switch spec.PayloadType {
 	case config.ClientDeliveryPayloadTypeScylla:
-		return messagepayload_scyllastore.NewMessagePayloadStoreWithContext(ctx, cfg.Storage.Cassandra, ttl)
+		if waitForInitializer(cfg, cluster) {
+			cfg.Storage.Cassandra.AutoCreateTable = false
+		}
+		return messagepayload_cqlstore.NewMessagePayloadStoreWithContext(ctx, cfg.Storage.Cassandra, ttl)
 	case config.ClientDeliveryPayloadTypeSingleNodeBadger:
 		return messagepayload_badger.NewMessagePayloadStore(cfg.Storage.Badger.Path, cfg.Cluster.LocalNodeID, ttl)
 	default:
@@ -68,19 +91,33 @@ func BuildDeliveryMetadataStoreWithContext(ctx context.Context, cfg config.AppCo
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	_ = cluster
 	spec, err := cfg.ResolveClientDeliverySpec()
 	if err != nil {
 		return nil, err
 	}
 	switch spec.QueueType {
 	case config.ClientDeliveryQueueTypeScylla:
-		return metadata_scyllastore.NewDeliveryMetadataStoreWithContext(
-			ctx,
-			cfg.Storage.Cassandra,
-			metadata_scyllastore.WithBucketDuration(cfg.Storage.DeliveryQueue.BucketDuration),
-		)
+		// Scylla 是当前 delivery metadata 的分布式后端：多个 broker 节点共享
+		// task/cursor/share-group 状态，并依赖 StateEpoch fence 隔离旧连接。
+		opts := []metadata_scyllastore.Option{metadata_scyllastore.WithBucketDuration(cfg.Storage.DeliveryQueue.BucketDuration)}
+		if waitForInitializer(cfg, cluster) {
+			opts = append(opts, metadata_scyllastore.WithSchemaInitializer(schemaInitializer(cfg.Cluster)))
+		}
+		db, err := metadata_scyllastore.NewDeliveryMetadataStoreWithContext(ctx, cfg.Storage.Cassandra, opts...)
+		if err != nil {
+			return nil, err
+		}
+		// delivery-schema uses a nil cluster only to initialize or verify DDL.
+		if cfg.Storage.Cassandra.RaftQueue && cluster != nil {
+			if err = db.StartQueueShards(cluster, cfg.Cluster); err != nil {
+				_ = db.Close()
+				return nil, err
+			}
+		}
+		return db, nil
 	case config.ClientDeliveryQueueTypeSingleNodeBadger:
+		// Badger 只用于 cluster.enable=false 的单节点模式；配置校验会拒绝集群模式，
+		// 避免多个 broker 节点各自持有不可见的本地 delivery queue。
 		return metadata_badgerstore.NewLocalDeliveryMetadataStore(cfg.Storage.Badger.Path, cfg.Cluster.LocalNodeID)
 	default:
 		return nil, fmt.Errorf(
@@ -109,12 +146,15 @@ func BuildClientDeliveryStoreWithContext(ctx context.Context, cfg config.AppConf
 	if err != nil {
 		return nil, err
 	}
+	if journal, ok := metadataStore.(interface{ SetReceiptTTL(time.Duration) }); ok {
+		journal.SetReceiptTTL(messagePayloadTTL(cfg))
+	}
 	payload, err := BuildMessagePayloadStoreWithContext(ctx, cfg, cluster)
 	if err != nil {
 		return nil, err
 	}
 
-	s, err := combined.NewClientDeliveryStore(metadataStore, payload)
+	s, err := combined.NewClientDeliveryStoreWithRetention(metadataStore, payload, messagePayloadTTL(cfg))
 	if err != nil {
 		return nil, err
 	}

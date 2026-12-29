@@ -267,6 +267,30 @@ func TestMQTT5SessionExpiryIntervalCapsClientValueByServerLimit(t *testing.T) {
 	}
 }
 
+func TestMQTT5SessionExpiryIntervalCapsNeverExpireByServerLimit(t *testing.T) {
+	clientExpiry := mqttNeverExpireSessionInterval
+
+	got := mqtt5SessionExpiryInterval(&packets.Connect{
+		Properties: &packets.ConnectProperties{SessionExpiryInterval: &clientExpiry},
+	}, config.BrokerLimits{SessionExpiryMaxSeconds: 30})
+
+	if got != 30 {
+		t.Fatalf("expected never-expire session expiry capped to 30, got %d", got)
+	}
+}
+
+func TestMQTT5SessionExpiryIntervalKeepsNeverExpireWhenServerAllows(t *testing.T) {
+	clientExpiry := mqttNeverExpireSessionInterval
+
+	got := mqtt5SessionExpiryInterval(&packets.Connect{
+		Properties: &packets.ConnectProperties{SessionExpiryInterval: &clientExpiry},
+	}, config.BrokerLimits{SessionExpiryMaxSeconds: 0})
+
+	if got != mqttNeverExpireSessionInterval {
+		t.Fatalf("expected never-expire session expiry preserved, got %d", got)
+	}
+}
+
 func TestApplyNegotiatedSessionExpiryToConnAckPropertiesUsesActualValue(t *testing.T) {
 	ca := &packets.ConnAck{}
 	applyConfigToConnAckProperties(ca, &config.ConnectAckProperty{})

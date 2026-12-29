@@ -23,15 +23,12 @@ require_dir() {
 echo "[beta] validating beta config profile"
 go run ./cmd/configcheck -profile beta etc/examples/config.beta.example.yaml
 
-echo "[beta] checking canonical deploy layout"
-require_dir deploy/k8s/local
-require_dir deploy/k8s/beta
-require_dir deploy/k8s/stress
-require_file deploy/k8s/README.md
-require_file deploy/k8s/beta/skytree-config.yaml
-require_file deploy/k8s/beta/skytree-statefulset.yaml
-require_file deploy/k8s/stress/skytree-stress.yaml
-require_file Dockerfile.k8s
+echo "[beta] checking canonical docker-compose deploy layout"
+require_dir deploy/docker
+require_file deploy/docker/docker-compose.yml
+require_file deploy/docker/Dockerfile
+require_file deploy/docker/config/skytree.cluster.yaml
+require_file deploy/docker/haproxy.cfg
 
 if [[ -f web/console/package.json ]]; then
   echo "[beta] building console assets"

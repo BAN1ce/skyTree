@@ -346,14 +346,22 @@ func (c *RaftGRPCClient) canRouteToNode(nodeID uint64) error {
 	if c.traffic.CanRouteToNode(nodeID) {
 		return nil
 	}
+	state := c.traffic.NodeTrafficState(nodeID)
 	reason := "node_not_ready"
-	switch c.traffic.NodeTrafficState(nodeID) {
+	switch state {
 	case cluster.TrafficStateSuspect:
 		reason = "node_suspect"
 	case cluster.TrafficStateDraining:
 		reason = "node_draining"
 	}
 	metric.RecordPeerRPCFastFail(nodeID, reason)
+	if logger.Logger != nil {
+		logger.Logger.Warn().
+			Uint64("node_id", nodeID).
+			Str("traffic_state", string(state)).
+			Str("reason", reason).
+			Msg("peer node is not traffic-ready")
+	}
 	return status.Error(codes.Unavailable, "peer node is not traffic-ready")
 }
 
@@ -454,6 +462,18 @@ func (c *RaftGRPCClient) markPeerSuspect(nodeID uint64, err error) {
 	metric.SetNodeTrafficState(nodeID, cluster.TrafficStateSuspect)
 }
 
+func (c *RaftGRPCClient) markPeerReadyIfSuspect(nodeID uint64) {
+	controller, ok := c.traffic.(cluster.TrafficController)
+	if !ok || controller == nil {
+		return
+	}
+	if controller.NodeTrafficState(nodeID) != cluster.TrafficStateSuspect {
+		return
+	}
+	controller.SetNodeState(nodeID, cluster.TrafficStateReady, "rpc_recovered")
+	metric.SetNodeTrafficState(nodeID, cluster.TrafficStateReady)
+}
+
 func (c *RaftGRPCClient) callClientDeliveryNotify(
 	ctx context.Context,
 	nodeID uint64,
@@ -530,6 +550,9 @@ func (c *RaftGRPCClient) NotifyClientDelivery(ctx context.Context, nodeID uint64
 		grpcMethodNotifyClientDelivery,
 		req,
 	)
+	if err == nil {
+		c.markPeerReadyIfSuspect(nodeID)
+	}
 	if err != nil {
 		// Drop the per-node connection on error so the next request will redial.
 		logger.Logger.Warn().Err(err).Uint64("nodeID", nodeID).Msg("gRPC call failed, dropping connection")
@@ -588,6 +611,9 @@ func (c *RaftGRPCClient) notifySharedSubscriptionWakeToNode(ctx context.Context,
 		Payload:      payload,
 	}
 	err := c.callClientDeliveryNotify(rpcCtx, nodeID, grpcMethodSharedWake, req)
+	if err == nil {
+		c.markPeerReadyIfSuspect(nodeID)
+	}
 	if err != nil {
 		logger.Logger.Warn().Err(err).Uint64("nodeID", nodeID).Msg("shared subscription wake gRPC call failed, dropping connection")
 		c.markPeerSuspect(nodeID, err)
@@ -679,6 +705,7 @@ func (c *RaftGRPCClient) RequestCloseClient(ctx context.Context, nodeID uint64, 
 		return fmt.Errorf("close client failed: %s", res.GetMessage())
 	}
 
+	c.markPeerReadyIfSuspect(nodeID)
 	return nil
 }
 
@@ -782,7 +809,20 @@ func (c *RaftGRPCClient) ResetConnection() {
 }
 
 // Close 关闭客户端
-func (c *RaftGRPCClient) Close() error {
+func (c *RaftGRPCClient) Close(ctx context.Context) error {
+	_ = ctx
 	c.ResetConnection()
 	return nil
+}
+
+// AppendQueue forwards a single logical delivery to its queue writer.
+func (c *RaftGRPCClient) AppendQueue(ctx context.Context, node uint64, req *nodepb.AppendQueueRequest) (*nodepb.AppendQueueResponse, error) {
+	if err := c.canRouteToNode(node); err != nil {
+		return nil, err
+	}
+	conn, err := c.getConn(ctx, node)
+	if err != nil {
+		return nil, err
+	}
+	return nodepb.NewClientDeliveryNotifyClient(conn).Append(ctx, req)
 }

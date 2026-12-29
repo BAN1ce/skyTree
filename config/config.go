@@ -3,6 +3,7 @@ package config
 // AppConfig is the root runtime configuration for SkyTree.
 // It is loaded once at startup and explicitly injected to downstream components.
 type AppConfig struct {
+	OpenAPI  OpenAPI        `yaml:"openapi"`
 	Server   Server         `yaml:"server"`
 	Broker   Broker         `yaml:"broker"`
 	Storage  Store          `yaml:"storage"`

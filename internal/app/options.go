@@ -5,8 +5,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/BAN1ce/skyTree/internal/app/lifecycle"
 	"github.com/BAN1ce/skyTree/config"
+	"github.com/BAN1ce/skyTree/internal/app/lifecycle"
+	"github.com/BAN1ce/skyTree/internal/broker/client"
 	"github.com/BAN1ce/skyTree/internal/broker/plugin"
 	"github.com/BAN1ce/skyTree/logger"
 	"github.com/kataras/go-events"
@@ -29,16 +30,21 @@ type Config struct {
 	LoggerInitializer    loggerInitFn
 	EventDriverBinder    eventDriverBinderFn
 	CriticalStartupGrace time.Duration
+	ClientManagerReady   func(*client.Manager)
 }
 
 // defaultConfig 根据应用配置生成默认构建选项。
-func defaultConfig(cfg config.AppConfig) *Config {
+func defaultConfig(cfg config.AppConfig) (*Config, error) {
+	plugins, err := buildDefaultPlugins(cfg)
+	if err != nil {
+		return nil, err
+	}
 	return &Config{
-		Plugins:              buildDefaultPlugins(cfg),
+		Plugins:              plugins,
 		LogHook:              &logger.DefaultCtxHook{},
 		LoggerInitializer:    logger.LoadWithHook,
 		CriticalStartupGrace: lifecycle.DefaultCriticalStartupGrace,
-	}
+	}, nil
 }
 
 // WithPlugins 使用指定插件集合替换默认插件集合。
@@ -83,6 +89,13 @@ func WithCriticalStartupGrace(grace time.Duration) Option {
 	}
 }
 
+// WithClientManagerReady 在 ClientManager 创建后注入回调（踢线、观测等嵌入式能力）。
+func WithClientManagerReady(fn func(*client.Manager)) Option {
+	return func(cfg *Config) {
+		cfg.ClientManagerReady = fn
+	}
+}
+
 // initLogger 执行日志初始化并校验全局 logger 已可用。
 func initLogger(appConfig *Config, logCfg config.Log) error {
 	if appConfig.LoggerInitializer == nil {
@@ -96,7 +109,7 @@ func initLogger(appConfig *Config, logCfg config.Log) error {
 }
 
 // buildDefaultPlugins 根据配置启用默认插件集合。
-func buildDefaultPlugins(cfg config.AppConfig) *plugin.Plugins {
+func buildDefaultPlugins(cfg config.AppConfig) (*plugin.Plugins, error) {
 	builder := plugin.NewBuilder()
 
 	if cfg.Plugins.Metric.Enabled {
@@ -104,16 +117,18 @@ func buildDefaultPlugins(cfg config.AppConfig) *plugin.Plugins {
 	}
 
 	if cfg.Plugins.Auth.Enabled {
-		builder.AddAuth()
+		if err := builder.AddAuth(cfg.Plugins.Auth); err != nil {
+			return nil, err
+		}
 	}
 
-	if cfg.Plugins.Auth.Auth.Enabled {
-		builder.AddAuthPacket(cfg.Plugins.Auth.Auth)
+	if cfg.Plugins.Auth.Packet.Enabled {
+		builder.AddAuthPacket(cfg.Plugins.Auth.Packet)
 	}
 
 	builder.AddErrorHandler()
 
-	return builder.Build()
+	return builder.Build(), nil
 }
 
 // getPluginStatus 返回用于启动日志展示的插件状态摘要。

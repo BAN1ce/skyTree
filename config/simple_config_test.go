@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func writeTempConfig(t *testing.T, content string) string {
@@ -18,8 +19,8 @@ func writeTempConfig(t *testing.T, content string) string {
 
 func TestLoadRejectsUnknownFields(t *testing.T) {
 	configFile := writeTempConfig(t, `
-server:
-  port: 9526
+openapi:
+  addr: ":9526"
 broker:
   listeners:
     - tcp://127.0.0.1:1883
@@ -63,8 +64,8 @@ storage:
 
 func TestLoadAcceptsKnownFields(t *testing.T) {
 	configFile := writeTempConfig(t, `
-server:
-  port: 9526
+openapi:
+  addr: ":9526"
 console:
   enabled: true
   username: admin
@@ -150,14 +151,23 @@ storage:
 	if err != nil {
 		t.Fatalf("load failed: %v", err)
 	}
-	if cfg.Server.Port != 9526 {
-		t.Fatalf("server.port = %d, want 9526", cfg.Server.Port)
+	if cfg.OpenAPI.Addr != ":9526" {
+		t.Fatalf("openapi.addr = %q, want :9526", cfg.OpenAPI.Addr)
+	}
+	if !cfg.OpenAPI.Enabled {
+		t.Fatal("openapi.enabled = false, want true")
 	}
 	if cfg.Logging.Level != "info" {
 		t.Fatalf("logging.level = %q, want info", cfg.Logging.Level)
 	}
 	if cfg.Broker.KeepAlive != 180 {
 		t.Fatalf("broker.keep_alive_seconds = %d, want 180", cfg.Broker.KeepAlive)
+	}
+	if cfg.Broker.ConnectionEstablishmentTimeout != 30*time.Second {
+		t.Fatalf("broker.connection_establishment_timeout = %s, want 30s", cfg.Broker.ConnectionEstablishmentTimeout)
+	}
+	if cfg.Broker.MaxConnections != 50000 {
+		t.Fatalf("broker.max_connections = %d, want 50000", cfg.Broker.MaxConnections)
 	}
 	if !cfg.Plugins.Metric.Enabled {
 		t.Fatal("expected metric plugin default to be enabled")
@@ -211,8 +221,8 @@ storage:
 
 func TestLoadAcceptsStartupOutputFields(t *testing.T) {
 	configFile := writeTempConfig(t, `
-server:
-  port: 9526
+openapi:
+  addr: ":9526"
 broker:
   listeners:
     - tcp://127.0.0.1:1883
@@ -244,8 +254,8 @@ logging:
 
 func TestLoadWhitelistedEnvOverridesYAML(t *testing.T) {
 	configFile := writeTempConfig(t, `
-server:
-  port: 9526
+openapi:
+  addr: ":9526"
 broker:
   listeners:
     - tcp://127.0.0.1:1883
@@ -256,17 +266,74 @@ storage:
     driver: single_node_badger
 `)
 
-	if err := os.Setenv("SERVER_PORT", "18888"); err != nil {
+	if err := os.Setenv("OPENAPI_ADDR", ":18888"); err != nil {
 		t.Fatalf("set env failed: %v", err)
 	}
-	defer os.Unsetenv("SERVER_PORT")
+	defer os.Unsetenv("OPENAPI_ADDR")
 
 	cfg, err := Load(configFile)
 	if err != nil {
 		t.Fatalf("load failed: %v", err)
 	}
-	if cfg.Server.Port != 18888 {
-		t.Fatalf("expected env override server port to 18888, got %d", cfg.Server.Port)
+	if cfg.OpenAPI.Addr != ":18888" {
+		t.Fatalf("expected env override openapi addr to :18888, got %q", cfg.OpenAPI.Addr)
+	}
+}
+
+func TestLoadAppliesBrokerConnectionProtectionEnvOverrides(t *testing.T) {
+	configFile := writeTempConfig(t, `
+broker:
+  listeners:
+    - tcp://127.0.0.1:1883
+  connection_establishment_timeout: 12s
+  max_connections: 1200
+storage:
+  delivery_queue:
+    driver: single_node_badger
+  payload:
+    driver: single_node_badger
+`)
+
+	t.Setenv("BROKER_CONNECTION_ESTABLISHMENT_TIMEOUT", "7s")
+	t.Setenv("BROKER_MAX_CONNECTIONS", "700")
+
+	cfg, err := Load(configFile)
+	if err != nil {
+		t.Fatalf("load failed: %v", err)
+	}
+	if cfg.Broker.ConnectionEstablishmentTimeout != 7*time.Second {
+		t.Fatalf("connection_establishment_timeout = %s, want 7s", cfg.Broker.ConnectionEstablishmentTimeout)
+	}
+	if cfg.Broker.MaxConnections != 700 {
+		t.Fatalf("max_connections = %d, want 700", cfg.Broker.MaxConnections)
+	}
+}
+
+func TestLoadAppliesOpenAPIEnabledEnvOverride(t *testing.T) {
+	configFile := writeTempConfig(t, `
+openapi:
+  enabled: true
+broker:
+  listeners:
+    - tcp://127.0.0.1:1883
+storage:
+  delivery_queue:
+    driver: single_node_badger
+  payload:
+    driver: single_node_badger
+`)
+
+	if err := os.Setenv("OPENAPI_ENABLED", "false"); err != nil {
+		t.Fatalf("set env failed: %v", err)
+	}
+	defer os.Unsetenv("OPENAPI_ENABLED")
+
+	cfg, err := Load(configFile)
+	if err != nil {
+		t.Fatalf("load failed: %v", err)
+	}
+	if cfg.OpenAPI.Enabled {
+		t.Fatal("openapi.enabled = true, want false")
 	}
 }
 
@@ -422,6 +489,16 @@ func TestBetaExampleConfigLoadsAndPassesBetaProfile(t *testing.T) {
 	}
 	if err := ValidateForProfile(cfg, ValidationProfileBeta); err != nil {
 		t.Fatalf("beta example config should satisfy beta profile: %v", err)
+	}
+}
+
+func TestProductionExampleConfigLoadsAndPassesBetaProfile(t *testing.T) {
+	cfg, err := Load("../etc/examples/config.production.example.yaml")
+	if err != nil {
+		t.Fatalf("production example config should load: %v", err)
+	}
+	if err := ValidateForProfile(cfg, ValidationProfileBeta); err != nil {
+		t.Fatalf("production example config should satisfy beta profile: %v", err)
 	}
 }
 

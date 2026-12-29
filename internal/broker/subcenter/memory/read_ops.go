@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"sort"
 
 	proto2 "github.com/BAN1ce/skyTree/proto/proto_topic"
 )
@@ -65,13 +66,13 @@ func (t *MemorySubCenter) GetAllMatchClientV2(ctx context.Context, req *proto2.G
 	_ = ctx
 	topic := req.GetTopic()
 
-	// clientID -> 聚合后的匹配结果。
-	type agg struct {
-		maxQoS  int32
-		matched []*proto2.MatchedSubscription
-	}
-	aggMap := make(map[string]*agg, 1024)
+	// 匹配内容和 StateEpoch 必须来自同一次状态机读取。REPLACE/RETIRE 持有写锁，
+	// 因此本读锁覆盖整个跨分片聚合，保证 Router 不会拿到撕裂的旧订阅/新 epoch 组合。
+	t.stateMux.RLock()
+	defer t.stateMux.RUnlock()
 
+	// 每个分片返回独立的匹配列表，可直接合并到本次响应。
+	var matches map[string][]*proto2.MatchedSubscription
 	for _, shardKey := range shardKeysForMatch(topic) {
 		shard, ok := t.getShard(shardKey)
 		if !ok {
@@ -81,37 +82,30 @@ func (t *MemorySubCenter) GetAllMatchClientV2(ctx context.Context, req *proto2.G
 		matchClient := shard.sub.matchTopicClientV2(topic)
 		shard.mux.RUnlock()
 
-		for clientID, subs := range matchClient {
-			if len(subs) == 0 {
-				continue
-			}
-			a, ok := aggMap[clientID]
-			if !ok {
-				a = &agg{}
-				aggMap[clientID] = a
-			}
-			for _, ms := range subs {
-				if ms == nil {
-					continue
-				}
-				if ms.GetQoS() > a.maxQoS {
-					a.maxQoS = ms.GetQoS()
-				}
-				a.matched = append(a.matched, ms)
-			}
+		if matches == nil {
+			matches = matchClient
+			continue
+		}
+		for id, subs := range matchClient {
+			matches[id] = append(matches[id], subs...)
 		}
 	}
 
-	resp := &proto2.GetAllMatchClientV2Response{Matches: make([]*proto2.ClientMatch, 0, len(aggMap))}
-	for clientID, a := range aggMap {
-		if a == nil {
-			continue
+	clientIDs := make([]string, 0, len(matches))
+	for id, subs := range matches {
+		if state := t.clientStates[id]; state != nil && state.active && len(subs) > 0 {
+			clientIDs = append(clientIDs, id)
 		}
-		resp.Matches = append(resp.Matches, &proto2.ClientMatch{
-			ClientID: clientID,
-			MaxQoS:   a.maxQoS,
-			Matched:  a.matched,
-		})
+	}
+	sort.Strings(clientIDs)
+
+	resp := &proto2.GetAllMatchClientV2Response{Matches: make([]*proto2.ClientMatch, 0, len(clientIDs))}
+	for _, id := range clientIDs {
+		match := &proto2.ClientMatch{ClientID: id, Matched: matches[id], StateEpoch: t.clientStates[id].stateEpoch}
+		for _, sub := range match.Matched {
+			match.MaxQoS = max(match.MaxQoS, sub.GetQoS())
+		}
+		resp.Matches = append(resp.Matches, match)
 	}
 	return resp, nil
 }

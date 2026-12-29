@@ -7,6 +7,7 @@
 package proto_will_delay
 
 import (
+	proto_session "github.com/BAN1ce/skyTree/proto/proto_session"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	reflect "reflect"
@@ -79,7 +80,11 @@ type WillDelayTask struct {
 	// ScheduledPublishTime is the planned publish time in Unix microseconds.
 	ScheduledPublishTime int64 `protobuf:"varint,2,opt,name=ScheduledPublishTime,json=scheduled_publish_time,proto3" json:"ScheduledPublishTime,omitempty"`
 	// OwnerToken fences stale tasks from previous connections.
-	OwnerToken    string `protobuf:"bytes,3,opt,name=OwnerToken,json=owner_token,proto3" json:"OwnerToken,omitempty"`
+	OwnerToken string `protobuf:"bytes,3,opt,name=OwnerToken,json=owner_token,proto3" json:"OwnerToken,omitempty"`
+	// MessageID 在所有发布和删除重试中保持稳定，用于下游幂等去重。
+	MessageID string `protobuf:"bytes,4,opt,name=MessageID,json=message_id,proto3" json:"MessageID,omitempty"`
+	// WillMessage 保存完整 Will 快照，使任务不依赖 Session 的生命周期。
+	WillMessage   *proto_session.WillMessage `protobuf:"bytes,5,opt,name=WillMessage,json=will_message,proto3" json:"WillMessage,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -133,6 +138,20 @@ func (x *WillDelayTask) GetOwnerToken() string {
 		return x.OwnerToken
 	}
 	return ""
+}
+
+func (x *WillDelayTask) GetMessageID() string {
+	if x != nil {
+		return x.MessageID
+	}
+	return ""
+}
+
+func (x *WillDelayTask) GetWillMessage() *proto_session.WillMessage {
+	if x != nil {
+		return x.WillMessage
+	}
+	return nil
 }
 
 // WillDelayState stores all pending tasks for snapshot persistence.
@@ -321,12 +340,15 @@ var File_proto_proto_will_delay_will_delay_proto protoreflect.FileDescriptor
 
 const file_proto_proto_will_delay_will_delay_proto_rawDesc = "" +
 	"\n" +
-	"'proto/proto_will_delay/will_delay.proto\x12\x10proto_will_delay\"\x83\x01\n" +
+	"'proto/proto_will_delay/will_delay.proto\x12\x10proto_will_delay\x1a!proto/proto_session/session.proto\"\xdb\x01\n" +
 	"\rWillDelayTask\x12\x1b\n" +
 	"\bClientID\x18\x01 \x01(\tR\tclient_id\x124\n" +
 	"\x14ScheduledPublishTime\x18\x02 \x01(\x03R\x16scheduled_publish_time\x12\x1f\n" +
 	"\n" +
-	"OwnerToken\x18\x03 \x01(\tR\vowner_token\"\xae\x01\n" +
+	"OwnerToken\x18\x03 \x01(\tR\vowner_token\x12\x1d\n" +
+	"\tMessageID\x18\x04 \x01(\tR\n" +
+	"message_id\x127\n" +
+	"\vWillMessage\x18\x05 \x01(\v2\x14.session.WillMessageR\fwill_message\"\xae\x01\n" +
 	"\x0eWillDelayState\x12A\n" +
 	"\x05Tasks\x18\x01 \x03(\v2+.proto_will_delay.WillDelayState.TasksEntryR\x05tasks\x1aY\n" +
 	"\n" +
@@ -365,24 +387,26 @@ func file_proto_proto_will_delay_will_delay_proto_rawDescGZIP() []byte {
 var file_proto_proto_will_delay_will_delay_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
 var file_proto_proto_will_delay_will_delay_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
 var file_proto_proto_will_delay_will_delay_proto_goTypes = []any{
-	(WillDelayRequestType)(0), // 0: proto_will_delay.WillDelayRequestType
-	(*WillDelayTask)(nil),     // 1: proto_will_delay.WillDelayTask
-	(*WillDelayState)(nil),    // 2: proto_will_delay.WillDelayState
-	(*WillDelayRequest)(nil),  // 3: proto_will_delay.WillDelayRequest
-	(*WillDelayResponse)(nil), // 4: proto_will_delay.WillDelayResponse
-	nil,                       // 5: proto_will_delay.WillDelayState.TasksEntry
+	(WillDelayRequestType)(0),         // 0: proto_will_delay.WillDelayRequestType
+	(*WillDelayTask)(nil),             // 1: proto_will_delay.WillDelayTask
+	(*WillDelayState)(nil),            // 2: proto_will_delay.WillDelayState
+	(*WillDelayRequest)(nil),          // 3: proto_will_delay.WillDelayRequest
+	(*WillDelayResponse)(nil),         // 4: proto_will_delay.WillDelayResponse
+	nil,                               // 5: proto_will_delay.WillDelayState.TasksEntry
+	(*proto_session.WillMessage)(nil), // 6: session.WillMessage
 }
 var file_proto_proto_will_delay_will_delay_proto_depIdxs = []int32{
-	5, // 0: proto_will_delay.WillDelayState.Tasks:type_name -> proto_will_delay.WillDelayState.TasksEntry
-	0, // 1: proto_will_delay.WillDelayRequest.Type:type_name -> proto_will_delay.WillDelayRequestType
-	1, // 2: proto_will_delay.WillDelayRequest.Task:type_name -> proto_will_delay.WillDelayTask
-	1, // 3: proto_will_delay.WillDelayResponse.DueTasks:type_name -> proto_will_delay.WillDelayTask
-	1, // 4: proto_will_delay.WillDelayState.TasksEntry.value:type_name -> proto_will_delay.WillDelayTask
-	5, // [5:5] is the sub-list for method output_type
-	5, // [5:5] is the sub-list for method input_type
-	5, // [5:5] is the sub-list for extension type_name
-	5, // [5:5] is the sub-list for extension extendee
-	0, // [0:5] is the sub-list for field type_name
+	6, // 0: proto_will_delay.WillDelayTask.WillMessage:type_name -> session.WillMessage
+	5, // 1: proto_will_delay.WillDelayState.Tasks:type_name -> proto_will_delay.WillDelayState.TasksEntry
+	0, // 2: proto_will_delay.WillDelayRequest.Type:type_name -> proto_will_delay.WillDelayRequestType
+	1, // 3: proto_will_delay.WillDelayRequest.Task:type_name -> proto_will_delay.WillDelayTask
+	1, // 4: proto_will_delay.WillDelayResponse.DueTasks:type_name -> proto_will_delay.WillDelayTask
+	1, // 5: proto_will_delay.WillDelayState.TasksEntry.value:type_name -> proto_will_delay.WillDelayTask
+	6, // [6:6] is the sub-list for method output_type
+	6, // [6:6] is the sub-list for method input_type
+	6, // [6:6] is the sub-list for extension type_name
+	6, // [6:6] is the sub-list for extension extendee
+	0, // [0:6] is the sub-list for field type_name
 }
 
 func init() { file_proto_proto_will_delay_will_delay_proto_init() }

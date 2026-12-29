@@ -1,6 +1,7 @@
 package packetid
 
 import (
+	"fmt"
 	"sync"
 	"testing"
 )
@@ -23,23 +24,39 @@ func (p *packetIDResult) setPacketIDIfNotExists(id uint16) bool {
 }
 
 func TestPacketIDFactory_NextPacketID(t *testing.T) {
+	const generatedCount = 50000
+
 	var (
 		packetIDResult = &packetIDResult{
 			id: map[uint16]struct{}{},
 		}
-		f = NewPacketIDFactory()
+		f     = NewPacketIDFactory()
+		wg    sync.WaitGroup
+		errCh = make(chan error, generatedCount)
 	)
 
 	f.SetID(0)
 
-	for i := 0; i < 50000; i++ {
+	for i := 0; i < generatedCount; i++ {
+		wg.Add(1)
 		go func() {
+			defer wg.Done()
+
 			id := f.NextPacketID()
 			if !packetIDResult.setPacketIDIfNotExists(id) {
-				t.Errorf("packetID %d is duplicate", id)
+				errCh <- fmt.Errorf("packetID %d is duplicate", id)
 			}
 
 		}()
+	}
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Error(err)
+	}
+	if got := len(packetIDResult.id); got != generatedCount {
+		t.Fatalf("generated packet IDs = %d, want %d", got, generatedCount)
 	}
 
 }

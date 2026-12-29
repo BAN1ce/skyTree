@@ -1,12 +1,15 @@
 # SkyTree cluster 示例配置。
 # 这是一个开发/测试集群示例，不是 beta 安全基线模板。
 
-server:
-  port: 9526
+openapi:
+  enabled: true
+  addr: ":9526"
 
 broker:
   listeners:
     - tcp://0.0.0.0:1883
+  connection_establishment_timeout: "30s"
+  max_connections: 50000
   no_sub_topic_behavior: 0
 
 storage:

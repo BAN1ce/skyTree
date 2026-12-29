@@ -26,7 +26,7 @@ func TestHandlePacketClosesWithoutDisconnectBeforeConnAck(t *testing.T) {
 	c1, c2 := net.Pipe()
 	defer c2.Close()
 
-	c := NewClient(c1)
+	c := NewClient(c1, WithConfig(Config{ConnectionEstablishmentTimeout: time.Second}))
 	c.ctx, c.cancel = context.WithCancelCause(context.Background())
 
 	readCh := make(chan *packets.ControlPacket, 1)
@@ -58,6 +58,27 @@ func TestHandlePacketClosesWithoutDisconnectBeforeConnAck(t *testing.T) {
 	}
 }
 
+func TestCloseInvokesOfflineHookAfterSuccessfulConnAck(t *testing.T) {
+	called := make(chan string, 1)
+	c := NewClient(&callbackConn{}, WithPlugin(&plugin.Plugins{ClientPlugin: plugin.ClientPlugin{
+		OnClientOffline: []plugin.OnClientOffline{func(clientID string) { called <- clientID }},
+	}}))
+	c.ID = "client-lifecycle"
+	c.ctx, c.cancel = context.WithCancelCause(context.Background())
+	c.connAckAccepted.Store(true)
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-called:
+		if got != "client-lifecycle" {
+			t.Fatalf("offline client=%q", got)
+		}
+	default:
+		t.Fatal("offline hook was not invoked")
+	}
+}
+
 func TestRunSendsConnAckForUnsupportedProtocolVersion(t *testing.T) {
 	if err := func() error { _, err := config.Load("../../../etc/config.yaml"); return err }(); err != nil {
 		t.Fatalf("config init: %v", err)
@@ -67,7 +88,7 @@ func TestRunSendsConnAckForUnsupportedProtocolVersion(t *testing.T) {
 	c1, c2 := net.Pipe()
 	defer c2.Close()
 
-	c := NewClient(c1)
+	c := NewClient(c1, WithConfig(Config{ConnectionEstablishmentTimeout: time.Second}))
 	runDone := make(chan struct{})
 	go func() {
 		defer close(runDone)

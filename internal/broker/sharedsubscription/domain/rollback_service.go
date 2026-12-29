@@ -12,6 +12,9 @@ import (
 	"github.com/google/uuid"
 )
 
+// RollbackStore 是回滚服务对共享订阅存储的最小写读依赖。
+//
+// 实现方需要保证状态更新具备原子性，避免同一任务在回滚和完成之间出现重复投递。
 type RollbackStore interface {
 	GetUnAckedSharedSubscriptionTasks(ctx context.Context, clientID string, shareGroup string, lastTS time.Time, lastTaskID uuid.UUID) ([]*sharedsubscription.ShareGroupTask, error)
 	QueryShareGroupTaskByMessageID(ctx context.Context, shareGroup string, messageID uuid.UUID, statuses []sharedsubscription.TaskStatus) (*sharedsubscription.ShareGroupTask, error)
@@ -20,12 +23,18 @@ type RollbackStore interface {
 	QueryProcessingTasksBefore(ctx context.Context, shareGroup string, beforeTime time.Time) ([]*sharedsubscription.ShareGroupTask, error)
 }
 
+// RollbackService 负责把已经分配但未确认完成的共享任务退回可消费状态。
+//
+// 它会根据 client delivery cursor 判断哪些任务尚未被确认，并在回滚后唤醒对应 share group 重新消费。
 type RollbackService struct {
 	store       RollbackStore
 	cursorStore delivery.CursorStore
 	wakeFunc    func(shareGroup string)
 }
 
+// NewRollbackService 创建共享订阅回滚服务。
+//
+// wakeFunc 在成功回滚任务后被调用，用于通知 manager/consumer 重新扫描 share group。
 func NewRollbackService(sharedStore RollbackStore, cursorStore delivery.CursorStore, wakeFunc func(shareGroup string)) *RollbackService {
 	return &RollbackService{
 		store:       sharedStore,
@@ -34,6 +43,9 @@ func NewRollbackService(sharedStore RollbackStore, cursorStore delivery.CursorSt
 	}
 }
 
+// RollbackClientTasks 回滚某个 client 在指定 share group 中未 ACK 的共享任务。
+//
+// 该方法常用于客户端离线或取消订阅后；它会先读取 client delivery cursor，避免回滚已经完成的任务。
 func (s *RollbackService) RollbackClientTasks(ctx context.Context, cmd RollbackCommand) {
 	if s == nil || s.store == nil || cmd.ClientID == "" || cmd.ShareGroup == "" {
 		return
@@ -51,7 +63,7 @@ func (s *RollbackService) RollbackClientTasks(ctx context.Context, cmd RollbackC
 		}
 	}
 
-	cursor, err := s.readCursor(ctx, cmd.ClientID)
+	cursor, err := s.readCursor(ctx, cmd.ClientID, cmd.StateEpoch)
 	if err != nil {
 		metric.RecordSharedRollback("client_offline", "error")
 		logger.Logger.Warn().Err(err).Str("clientID", cmd.ClientID).Msg("failed to read delivery cursor")
@@ -99,6 +111,9 @@ func (s *RollbackService) RollbackClientTasks(ctx context.Context, cmd RollbackC
 	}
 }
 
+// RequeueTimeoutTasks 将 processing 状态停留过久的共享任务重新置为 pending。
+//
+// 这是 consumer/runner 异常退出时的兜底恢复路径，避免共享任务永久卡在处理中。
 func (s *RollbackService) RequeueTimeoutTasks(ctx context.Context, shareGroup string, cutoffTime time.Time) {
 	if s == nil || s.store == nil || shareGroup == "" {
 		return
@@ -177,16 +192,19 @@ func (s *RollbackService) prepareTaskRollback(ctx context.Context, shareGroup st
 	return err == nil && updated
 }
 
-func (s *RollbackService) readCursor(ctx context.Context, clientID string) (*store.DeliveryCursor, error) {
+func (s *RollbackService) readCursor(ctx context.Context, clientID string, stateEpoch uint64) (*store.DeliveryCursor, error) {
 	if s.cursorStore == nil {
-		return &store.DeliveryCursor{ClientID: clientID, LastTS: time.Time{}, LastTaskID: uuid.Nil}, nil
+		return &store.DeliveryCursor{ClientID: clientID, StateEpoch: stateEpoch, LastTS: time.Time{}, LastTaskID: uuid.Nil}, nil
 	}
-	cursor, err := s.cursorStore.ReadCursor(ctx, clientID)
+	cursor, err := s.cursorStore.ReadCursor(ctx, store.DeliveryCursorReadRequest{
+		ClientID:           clientID,
+		ExpectedStateEpoch: stateEpoch,
+	})
 	if err != nil {
 		return nil, err
 	}
 	if cursor == nil {
-		return &store.DeliveryCursor{ClientID: clientID, LastTS: time.Time{}, LastTaskID: uuid.Nil}, nil
+		return &store.DeliveryCursor{ClientID: clientID, StateEpoch: stateEpoch, LastTS: time.Time{}, LastTaskID: uuid.Nil}, nil
 	}
 	return cursor, nil
 }

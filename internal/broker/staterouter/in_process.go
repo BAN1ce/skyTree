@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/BAN1ce/skyTree/internal/broker/delivery"
+	"github.com/BAN1ce/skyTree/logger"
+	"github.com/BAN1ce/skyTree/pkg/brokerapi/persistence"
 	"github.com/BAN1ce/skyTree/pkg/brokerapi/session"
 	"github.com/BAN1ce/skyTree/pkg/brokerapi/subscription"
 	"github.com/BAN1ce/skyTree/pkg/cluster"
@@ -18,36 +21,47 @@ import (
 // It is injected so the state router does not depend on the delivery layer directly.
 type PublishRouteHandler func(context.Context, RoutePublishRequest) error
 
-// InProcessDependencies bundles the collaborators required to build an
-// InProcessClient. SessionCenter, SubscriptionCenter and PublishRoute are
-// mandatory; NodeController is only needed for cross-node owner takeover and
-// may be nil on a single-node deployment.
-type InProcessDependencies struct {
-	SessionCenter      session.Center
-	SubscriptionCenter subscription.Center
-	NodeController     cluster.NodeController
-	PublishRoute       PublishRouteHandler
+// ClientStateTransitionApplier 把 Session Center 已提交的 durable transition 应用到一个
+// 派生 client-state projection。Session Center 是权威日志；subscription projection 是
+// CONNECT 的强依赖，delivery projection 只能作为 best-effort cleanup/fence 更新。
+type ClientStateTransitionApplier interface {
+	ApplyClientStateTransition(ctx context.Context, acquired *AcquireSessionResponse) error
 }
 
-// InProcessClient is the in-process implementation of the Client boundary.
-// It serves state and route operations by calling the local session and
-// subscription centers directly (no network hop). The struct holds no
-// per-connection state: caller identity (broker node, client id, owner token)
-// travels in every request, so a single instance is shared by all connections
-// and the same signatures can back a future remote/RPC implementation.
+// InProcessDependencies bundles the collaborators required to build an
+// InProcessClient. SessionCenter, SubscriptionCenter and PublishRoute are
+// mandatory; DeliveryTransitions and NodeController are optional. Delivery
+// transition failures must not block CONNECT because Raft session center is the
+// lifecycle source of truth.
+type InProcessDependencies struct {
+	SessionCenter       session.Center
+	SubscriptionCenter  subscription.Center
+	DeliveryTransitions persistence.ClientStateTransitionStore
+	NodeController      cluster.NodeController
+	PublishRoute        PublishRouteHandler
+}
+
+// InProcessClient 是 Client 边界的进程内实现。
+// 它不保存单连接状态；broker、ClientID 和 OwnerToken 均由请求携带，CONNECT 则必须通过
+// StateTransitionCenter 的单条日志命令取得逻辑 session 状态。
 type InProcessClient struct {
 	sessionCenter      session.Center
+	transitionCenter   session.StateTransitionCenter
 	subscriptionCenter subscription.Center
+	transitionAppliers []ClientStateTransitionApplier
 	nodeController     cluster.NodeController
 	publishRoute       PublishRouteHandler
 }
 
-// NewInProcessClient validates the mandatory dependencies and returns a ready
-// InProcessClient. It returns an error (rather than panicking) when a required
-// collaborator is missing so wiring mistakes surface at startup.
+// NewInProcessClient 校验依赖并构造进程内状态路由。
+// SessionCenter 必须同时实现 StateTransitionCenter，防止接入路径退回分步 session/owner 更新。
 func NewInProcessClient(deps InProcessDependencies) (*InProcessClient, error) {
 	if deps.SessionCenter == nil {
 		return nil, errors.New("session center is nil")
+	}
+	transitionCenter, ok := deps.SessionCenter.(session.StateTransitionCenter)
+	if !ok {
+		return nil, fmt.Errorf("session center %T does not support state transitions", deps.SessionCenter)
 	}
 	if deps.SubscriptionCenter == nil {
 		return nil, errors.New("subscription center is nil")
@@ -55,27 +69,32 @@ func NewInProcessClient(deps InProcessDependencies) (*InProcessClient, error) {
 	if deps.PublishRoute == nil {
 		return nil, errors.New("publish route handler is nil")
 	}
+	transitionAppliers := []ClientStateTransitionApplier{
+		subscriptionTransitionApplier{center: deps.SubscriptionCenter},
+	}
+	if q, ok := deps.DeliveryTransitions.(persistence.DeferredDeliveryQueue); ok {
+		q.SetDeliverySessionReader(deps.SessionCenter)
+	}
+	if deps.DeliveryTransitions != nil {
+		transitionAppliers = append(transitionAppliers, deliveryTransitionApplier{store: deps.DeliveryTransitions})
+	}
 	return &InProcessClient{
 		sessionCenter:      deps.SessionCenter,
+		transitionCenter:   transitionCenter,
 		subscriptionCenter: deps.SubscriptionCenter,
+		transitionAppliers: transitionAppliers,
 		nodeController:     deps.NodeController,
 		publishRoute:       deps.PublishRoute,
 	}, nil
 }
 
-// AcquireSession opens or restores the client's session and makes the calling
-// broker the session owner. It runs the connect-time ownership protocol in
-// three steps:
+// AcquireSession 原子打开或替换逻辑 session，并让当前 broker 接管 owner。
 //
-//  1. OpenSessionForConnect creates or reloads the persistent session state.
-//  2. On Clean Start, ReplaceSessionStateOnCleanStart discards the old state.
-//  3. TakeOverSessionOwner records this node + owner token as the owner and
-//     reports any previous owner so the caller can close that stale connection.
-//
-// Finally the owner token is mirrored into the subscription center so that
-// later subscription writes can be fenced against a stale owner. The request
-// carries BrokerNodeID and OwnerToken precisely because ownership is a
-// cluster-wide, single-writer concern rather than a local lookup.
+// session payload、StateEpoch、OwnerToken 和 pending TransitionID 通过 Session Center 的同一条
+// Raft/WAL 命令提交。StateEpoch 表示逻辑 MQTT session，而不是网络连接；普通重连只更新 owner。
+// CONNECT 必须等待 subscription projection 成功应用同一份 transition，确保订阅
+// StateEpoch fence 指向当前逻辑 session。普通 client delivery queue 在 Scylla cluster
+// 模式下只作为弱一致 backlog；cleanup/fence 更新是 best-effort，不阻塞 CONNECT。
 func (c *InProcessClient) AcquireSession(
 	ctx context.Context,
 	req AcquireSessionRequest,
@@ -83,52 +102,135 @@ func (c *InProcessClient) AcquireSession(
 	if err := validateAcquireSessionRequest(req); err != nil {
 		return nil, err
 	}
-	// Step 1: open or reload the persistent session.
-	openResp, err := c.sessionCenter.OpenSessionForConnect(ctx, &proto_session.OpenSessionForConnectRequest{
-		ClientID:              req.ClientID,
-		WillMessage:           req.WillMessage,
-		SessionExpiryInterval: req.SessionExpiryInterval,
-		NowUnixNano:           req.NowUnixNano,
-	})
-	if err != nil {
-		return nil, err
+	if req.NowUnixNano <= 0 {
+		req.NowUnixNano = time.Now().UnixNano()
 	}
-	// Step 2: Clean Start wipes any prior session state for this client.
-	if req.CleanStart {
-		if err := c.sessionCenter.ReplaceSessionStateOnCleanStart(ctx, &proto_session.ReplaceSessionStateOnCleanStartRequest{
+	atomicResponse, err := c.transitionCenter.AcquireSessionStateForConnect(
+		ctx,
+		&proto_session.AcquireSessionStateForConnectRequest{
 			ClientID:              req.ClientID,
 			WillMessage:           req.WillMessage,
 			SessionExpiryInterval: req.SessionExpiryInterval,
 			NowUnixNano:           req.NowUnixNano,
-		}); err != nil {
-			return nil, err
-		}
-	}
-	// Step 3: claim ownership for this node; the response surfaces the
-	// previous owner (possibly on another node) when one existed.
-	takeoverResp, err := c.sessionCenter.TakeOverSessionOwner(ctx, &proto_session.TakeOverSessionOwnerRequest{
-		Owner: &proto_session.SessionOwner{
-			ClientID:   req.ClientID,
-			NodeID:     req.BrokerNodeID,
-			OwnerToken: req.OwnerToken,
-			Online:     true,
+			CleanStart:            req.CleanStart,
+			Owner: &proto_session.SessionOwner{
+				ClientID:   req.ClientID,
+				NodeID:     req.BrokerNodeID,
+				OwnerToken: req.OwnerToken,
+				Online:     true,
+			},
 		},
-	})
+	)
 	if err != nil {
 		return nil, err
 	}
-	// Mirror the owner token into the subscription center so subscription
-	// writes share the same fencing token as the session.
-	if _, err := c.subscriptionCenter.SetClientOwnerToken(ctx, &proto_topic.SetClientOwnerTokenRequest{
-		ClientID:   req.ClientID,
-		OwnerToken: req.OwnerToken,
-	}); err != nil {
-		return nil, err
+	openResponse := &proto_session.OpenSessionForConnectResponse{
+		OldSession:       atomicResponse.GetOldSession(),
+		OldSessionExists: atomicResponse.GetOldSessionExists(),
+		Session:          atomicResponse.GetSession(),
 	}
-	return &AcquireSessionResponse{
-		OpenSession: openResp,
-		Takeover:    takeoverResp,
-	}, nil
+	takeoverResponse := &proto_session.TakeOverSessionOwnerResponse{
+		PreviousOwner:       atomicResponse.GetPreviousOwner(),
+		PreviousOwnerExists: atomicResponse.GetPreviousOwnerExists(),
+		Owner:               atomicResponse.GetOwner(),
+	}
+	acquired := &AcquireSessionResponse{
+		OpenSession:   openResponse,
+		Takeover:      takeoverResponse,
+		StateEpoch:    atomicResponse.GetSession().GetStateEpoch(),
+		Transition:    atomicResponse.GetTransition(),
+		OwnerAcquired: true,
+	}
+	if acquired.Transition != nil {
+		if err := c.applyClientStateTransition(ctx, acquired); err != nil {
+			return nil, err
+		}
+	}
+	return acquired, nil
+}
+
+func (c *InProcessClient) applyClientStateTransition(ctx context.Context, acquired *AcquireSessionResponse) error {
+	transition := acquired.Transition
+	if len(c.transitionAppliers) == 0 {
+		return errors.New("client state transition appliers are not configured")
+	}
+	for _, applier := range c.transitionAppliers {
+		if applier == nil {
+			return errors.New("client state transition applier is nil")
+		}
+		if err := applier.ApplyClientStateTransition(ctx, acquired); err != nil {
+			logger.Logger.Error().
+				Err(err).
+				Str("client", transition.GetClientID()).
+				Uint64("state_epoch", transition.GetToEpoch()).
+				Msg("client state transition propagation failed")
+			return err
+		}
+	}
+	return nil
+}
+
+type subscriptionTransitionApplier struct {
+	center subscription.Center
+}
+
+func (a subscriptionTransitionApplier) ApplyClientStateTransition(
+	ctx context.Context,
+	acquired *AcquireSessionResponse,
+) error {
+	if a.center == nil {
+		return errors.New("subscription center is nil")
+	}
+	resp, err := a.center.ApplyClientStateTransition(
+		ctx,
+		&proto_topic.ApplyClientStateTransitionRequest{
+			Transition:         acquired.Transition,
+			ExpireOnDisconnect: acquired.OpenSession.GetSession().GetSessionExpiryInterval() == 0,
+		},
+	)
+	if err != nil {
+		return fmt.Errorf("apply client state transition to subscription: %w", err)
+	}
+	if resp == nil {
+		return errors.New("apply client state transition to subscription: nil response")
+	}
+	switch resp.GetStatus() {
+	case proto_topic.ClientStateTransitionApplyStatus_CLIENT_STATE_TRANSITION_APPLIED,
+		proto_topic.ClientStateTransitionApplyStatus_CLIENT_STATE_TRANSITION_ALREADY_APPLIED:
+		return nil
+	default:
+		return fmt.Errorf("apply client state transition to subscription: status %s", resp.GetStatus())
+	}
+}
+
+type deliveryTransitionApplier struct {
+	store persistence.ClientStateTransitionStore
+}
+
+func (a deliveryTransitionApplier) ApplyClientStateTransition(
+	ctx context.Context,
+	acquired *AcquireSessionResponse,
+) error {
+	if a.store == nil {
+		return errors.New("delivery transition store is nil")
+	}
+	if q, ok := a.store.(persistence.DeferredDeliveryQueue); ok && acquired.FreshTemporaryActivation() {
+		empty, err := q.CanDeferQueue(ctx, acquired.Transition.GetClientID())
+		if err != nil {
+			return fmt.Errorf("check delivery queue: %w", err)
+		}
+		if empty {
+			return nil
+		}
+	}
+	status, err := a.store.ApplyClientStateTransition(ctx, acquired.Transition)
+	if err != nil {
+		return fmt.Errorf("apply delivery transition: %w", err)
+	}
+	if status != persistence.ClientStateTransitionApplied && status != persistence.ClientStateTransitionAlreadyApplied {
+		return fmt.Errorf("delivery transition not applied: %v", status)
+	}
+	return nil
 }
 
 // SaveOfflineState persists the client's state when it disconnects: unfinished
@@ -150,9 +252,7 @@ func (c *InProcessClient) SaveOfflineState(ctx context.Context, req SaveOfflineS
 	})
 }
 
-// Subscribe stores the subscriptions for the owner-held client and returns the
-// QoS finally granted per topic. Each subscription is capped at MaxQoS and
-// created individually so a single granted-QoS value maps back to each topic.
+// Subscribe 在同一条状态机命令中按包内顺序提交，并保留重复过滤器各自的结果。
 func (c *InProcessClient) Subscribe(ctx context.Context, req SubscribeRequest) (*SubscribeResponse, error) {
 	if err := validateClientOwnerRequest(req.ClientID, req.OwnerToken, req.BrokerNodeID); err != nil {
 		return nil, err
@@ -160,30 +260,30 @@ func (c *InProcessClient) Subscribe(ctx context.Context, req SubscribeRequest) (
 	if req.Subscribe == nil {
 		return nil, errors.New("subscribe packet is nil")
 	}
+	if req.StateEpoch == 0 {
+		return nil, errors.New("state epoch is required")
+	}
 	subscribePacket := subscribeWithQoSCap(req.Subscribe, req.MaxQoS)
-	granted := make([]int32, 0, len(subscribePacket.Subscriptions))
-	for _, sub := range subscribePacket.Subscriptions {
-		singleReq := &packets.Subscribe{
-			PacketID:      subscribePacket.PacketID,
-			Properties:    subscribePacket.Properties,
-			Subscriptions: []packets.SubOptions{sub},
-		}
-		rsp, err := c.subscriptionCenter.CreateSub(
-			ctx,
-			subscription.NewProtoSubRequest(singleReq, req.ClientID, req.OwnerToken),
-		)
-		if err != nil {
-			return nil, err
-		}
-		ack := int32(-1)
-		if rsp != nil && rsp.GetTopics() != nil {
-			if value, ok := rsp.GetTopics()[sub.Topic]; ok {
-				ack = value
+	resp, err := c.subscriptionCenter.CreateSub(ctx, subscription.NewProtoSubRequest(subscribePacket, req.ClientID, req.OwnerToken, req.StateEpoch))
+	if err != nil {
+		return nil, err
+	}
+	n := len(subscribePacket.Subscriptions)
+	out := &SubscribeResponse{GrantedQoS: make([]int32, n), Created: make([]bool, n)}
+	results := resp.GetResults()
+	for j, sub := range subscribePacket.Subscriptions {
+		out.GrantedQoS[j] = -1
+		if len(results) == n && results[j] != nil {
+			out.GrantedQoS[j] = results[j].GrantedQoS
+			out.Created[j] = results[j].Created
+		} else if len(results) == 0 {
+			// 旧节点只返回主题映射，无法证明首次创建。保留授权结果，禁止猜测 RH=1。
+			if qos, ok := resp.GetTopics()[sub.Topic]; ok {
+				out.GrantedQoS[j] = qos
 			}
 		}
-		granted = append(granted, ack)
 	}
-	return &SubscribeResponse{GrantedQoS: granted}, nil
+	return out, nil
 }
 
 // DeleteClientSubscriptions removes all subscriptions for the owner-held
@@ -196,9 +296,13 @@ func (c *InProcessClient) DeleteClientSubscriptions(
 	if err := validateClientOwnerRequest(req.ClientID, req.OwnerToken, req.BrokerNodeID); err != nil {
 		return err
 	}
+	if req.StateEpoch == 0 {
+		return errors.New("state epoch is required")
+	}
 	_, err := c.subscriptionCenter.DeleteClient(ctx, &proto_topic.DeleteClientRequest{
 		ClientID:   req.ClientID,
 		OwnerToken: req.OwnerToken,
+		StateEpoch: req.StateEpoch,
 	})
 	return err
 }
@@ -217,9 +321,15 @@ func (c *InProcessClient) ListClientSubscriptions(
 	if req.BrokerNodeID == 0 {
 		return nil, errors.New("broker node id is required")
 	}
+	if req.StateEpoch == 0 {
+		return nil, errors.New("state epoch is required")
+	}
 	resp, err := c.subscriptionCenter.GetClientSubscriptions(
 		ctx,
-		&proto_topic.GetClientSubscriptionsRequest{ClientID: req.ClientID},
+		&proto_topic.GetClientSubscriptionsRequest{
+			ClientID:   req.ClientID,
+			StateEpoch: req.StateEpoch,
+		},
 	)
 	if err != nil {
 		return nil, err

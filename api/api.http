@@ -1,19 +1,19 @@
-### Health
+### Health (readiness semantics; 503 when not started or cluster unhealthy)
 GET http://localhost:9526/health
 Accept: application/json
 
 ###
-### Liveness
+### Liveness (always 200 when HTTP server responds)
 GET http://localhost:9526/health/liveness
 Accept: application/json
 
 ###
-### Readiness
+### Readiness (503 during shutdown or when cluster health check fails)
 GET http://localhost:9526/health/readiness
 Accept: application/json
 
 ###
-### Startup
+### Startup (503 until application startup completes)
 GET http://localhost:9526/health/startup
 Accept: application/json
 

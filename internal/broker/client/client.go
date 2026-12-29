@@ -17,15 +17,20 @@ import (
 	"github.com/google/uuid"
 )
 
+// Config 保存单个 client 运行时需要的 broker 能力和投递参数快照。
+//
+// 该配置在连接创建时注入，之后不应依赖全局配置动态变化；需要运行时可变能力时应放到专门组件中。
 type Config struct {
-	WindowSize       int
-	ReadStoreTimeout time.Duration
-	WriteTimeout     time.Duration
-	KeepAlive        time.Duration
-	BrokerConfig     config.Broker
+	WindowSize                     int
+	ReadStoreTimeout               time.Duration
+	WriteTimeout                   time.Duration
+	KeepAlive                      time.Duration
+	ConnectionEstablishmentTimeout time.Duration
+	BrokerConfig                   config.Broker
 	// BrokerConfigResolved indicates BrokerConfig has already gone through
 	// full config loading/defaulting and should be used as-is.
 	BrokerConfigResolved bool
+	ReservedTopics       ReservedTopicConfig
 	ClusterConfig        config.Cluster
 	DeliveryConfig       config.DeliveryRunner
 
@@ -52,6 +57,9 @@ const (
 	enhancedAuthReauthenticating
 )
 
+// Handler 表示 client 控制包处理链中的一个处理器。
+//
+// Handler 运行在单连接协议路径上，应通过传入的 Client 访问连接状态，并避免长时间阻塞 socket 读循环。
 type Handler interface {
 	HandlePacket(context.Context, *packets.ControlPacket, *Client) error
 }
@@ -137,6 +145,11 @@ type Client struct {
 
 	// ownerToken 是绑定当前活跃连接的 fencing token，避免旧节点或旧请求修改新连接。
 	ownerToken string
+	// 归属巡检已确认该连接过期，关闭时不能再写会话或通知共享订阅离线。
+	ownerRevoked atomic.Bool
+
+	// stateEpoch 是当前逻辑 MQTT session 的版本，用于 fencing 下行 delivery cursor/task。
+	stateEpoch uint64
 
 	// cleanSession 记录 MQTT3 clean session / MQTT5 clean start 相关会话语义。
 	cleanSession bool
@@ -176,7 +189,8 @@ type Client struct {
 	deliveryRunnerOnce sync.Once
 
 	// deliveryWakeCh 用于唤醒当前 client 的投递 runner 读取新任务。
-	deliveryWakeCh chan struct{}
+	deliveryWakeCh     chan struct{}
+	deliveryProgressCh chan struct{} // ACK/窗口变化不代表有新任务
 	// deliveryListenerID 是注册到本地投递事件中心的监听器 ID。
 	deliveryListenerID string
 	// deliveryListenerOnce 保证投递事件监听只注册一次。
@@ -184,6 +198,8 @@ type Client struct {
 
 	// outgoingInflight 保存下行 QoS1/QoS2 已发送但尚未完成 ACK 流程的消息。
 	outgoingInflight *outgoingInflightStore
+	deliveryProgress deliveryProgress
+	scanSeq          int64 // 仅由投递 runner 访问
 
 	// outgoingReplayCursor 记录普通下行 QoS1 断线后需要从哪个 delivery task 开始重放。
 	outgoingReplayCursor *outgoingReplayCursor

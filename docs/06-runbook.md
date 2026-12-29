@@ -20,7 +20,7 @@ keywords:
 
 ### Prerequisites
 
-- Go 1.24+
+- Go 1.27.5+
 - accessible config file under `etc/`
 
 ### Start command
@@ -33,7 +33,7 @@ go run ./cmd/main.go --config ./etc/config.yaml
 
 ```bash
 make test-configs
-make test-short
+make test-unit
 make test-race-core
 ```
 
@@ -91,7 +91,6 @@ Useful scripts under `scripts/`:
 
 - `validate_configs.sh`
 - `test-build.sh`
-- `start-k8s-console.sh`
 - `test_scylla_integration.sh`
 - `test_cluster_api.sh`
 - `mqtt_functional_test.sh`
@@ -100,8 +99,8 @@ Useful scripts under `scripts/`:
 ## 7. Safe Change Procedure
 
 1. Update config/schema/contracts and tests first.
-2. Run fast checks (`test-configs`, `test-short`).
-3. For beta-blocking distributed or storage changes, run `make beta-check`.
+2. Run fast checks (`test-configs`, `test-unit`).
+3. For beta-blocking storage or deployment changes, run `make beta-check`.
 4. Run race checks for broker core.
 5. Validate management APIs and cluster path manually.
 6. Update `docs/` docs affected by behavior changes.

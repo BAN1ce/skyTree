@@ -4,88 +4,94 @@ import "time"
 
 // Plugins 插件配置
 type Plugins struct {
-	// Metric 插件配置
-	Metric MetricPlugin `yaml:"metric"`
+	Metric   MetricPlugin   `yaml:"metric"`
+	Auth     AuthPlugin     `yaml:"auth"`
+	ACL      ACLPlugin      `yaml:"acl"`
+	SysTopic SysTopicPlugin `yaml:"sys_topic"`
+	Custom   []CustomPlugin `yaml:"custom"`
+}
 
-	// Auth 插件配置
-	Auth AuthPlugin `yaml:"auth"`
-
-	// ACL 插件配置
-	ACL ACLPlugin `yaml:"acl"`
-
-	// 自定义插件配置
-	Custom []CustomPlugin `yaml:"custom"`
+// SysTopicPlugin 控制 $SYS 客户端生命周期事件发布。
+// 该能力为通用 broker 特性,不含任何业务语义:它只把上线/下线事件发到
+// $SYS/brokers/{node}/clients/{clientID}/connected|disconnected,由外部订阅者消费。
+type SysTopicPlugin struct {
+	// Enabled 总开关。关闭时不注册生命周期 hook、不创建 worker,完全零开销。
+	Enabled bool `yaml:"enabled"`
+	// NodeName 写入主题中的 {node};为空时回退到集群 LocalNodeID 或 "single"。
+	NodeName string `yaml:"node_name"`
+	// QoS 事件发布质量,取值 0/1/2,默认 1(至少一次)。
+	QoS byte `yaml:"qos" default:"1"`
+	// QueueSize 异步有界队列容量,满时丢弃并计数。默认 10000。
+	QueueSize int `yaml:"queue_size" default:"10000"`
+	// PublishTimeoutMS 单次发布超时(毫秒),默认 200。
+	PublishTimeoutMS int `yaml:"publish_timeout_ms" default:"200"`
+	// EmitConnected / EmitDisconnected 分事件开关,nil 视为开启。
+	EmitConnected    *bool `yaml:"emit_connected"`
+	EmitDisconnected *bool `yaml:"emit_disconnected"`
 }
 
 // MetricPlugin 监控插件配置
 type MetricPlugin struct {
-	Enabled bool `yaml:"enabled"` // 是否启用监控插件，默认启用
+	Enabled bool `yaml:"enabled"`
 }
 
-// AuthPlugin 认证插件配置
+// AuthPlugin CONNECT 与 AUTH 报文认证配置
 type AuthPlugin struct {
-	Enabled bool       `yaml:"enabled"` // 是否启用认证插件，默认禁用
-	Auth    AuthConfig `yaml:"auth"`    // AUTH报文处理配置
+	Enabled             bool             `yaml:"enabled"`
+	AllowAnonymous      bool             `yaml:"allow_anonymous"`
+	UsersFile           string           `yaml:"users_file" env:"PLUGINS_AUTH_USERS_FILE" env-default:""`
+	ConnectHTTPEndpoint string           `yaml:"connect_http_endpoint"`
+	ConnectGRPCEndpoint string           `yaml:"connect_grpc_endpoint"`
+	ConnectGRPCTLS      TLS              `yaml:"connect_grpc_tls"`
+	ConnectTimeout      int              `yaml:"connect_timeout" default:"5"`
+	Packet              AuthPacketConfig `yaml:"packet"`
 }
 
-// AuthConfig AUTH报文处理配置
-type AuthConfig struct {
-	// Enabled 是否启用AUTH处理
-	Enabled bool `yaml:"enabled"`
-
-	// HTTPEndpoint HTTP认证服务地址（可选）
+// AuthPacketConfig MQTT5 AUTH 报文处理配置
+type AuthPacketConfig struct {
+	Enabled      bool   `yaml:"enabled"`
 	HTTPEndpoint string `yaml:"http_endpoint"`
-
-	// GRPCEndpoint gRPC认证服务地址（可选）
 	GRPCEndpoint string `yaml:"grpc_endpoint"`
-
-	// Timeout 超时时间（秒），默认5秒，最大10秒
-	Timeout int `yaml:"timeout" default:"5"`
+	GRPCTLS      TLS    `yaml:"grpc_tls"`
+	Timeout      int    `yaml:"timeout" default:"5"`
 }
 
-// ACLPlugin provides topic-level publish/subscribe authorization.
-// Rules are loaded from a local file (preferred when exists) otherwise from KeyStore (Badger/Redis/etc).
+// AuthConfig is kept as an alias for backward-compatible references in code.
+type AuthConfig = AuthPacketConfig
+
+// ACLPlugin is kept as a backward-compatible config section.
+//
+// Base skyTree no longer constructs an ACL implementation from this section.
+// Deployments that need ACL must inject an extension.ACLProvider through
+// pkg/skytree.
 type ACLPlugin struct {
-	Enabled bool `yaml:"enabled"`
-
-	// File is the ACL rules file path. When exists, it takes precedence and KeyStore is not read.
-	File string `yaml:"file"`
-
-	// KeyStoreKey is the key used to read ACL rules from KeyStore when File is absent.
-	// The value is a YAML blob compatible with the file format.
-	KeyStoreKey string `yaml:"keystore_key"`
-
-	// DefaultDeny denies when no rule matches.
-	DefaultDeny bool `yaml:"default_deny"`
-
-	// ReloadInterval enables periodic reload when > 0.
-	// Phase-2 feature; current implementation loads once at startup/hot path.
+	Enabled        bool          `yaml:"enabled"`
+	File           string        `yaml:"file"`
+	KeyStoreKey    string        `yaml:"keystore_key"`
+	DefaultDeny    bool          `yaml:"default_deny"`
 	ReloadInterval time.Duration `yaml:"reload_interval"`
-
-	// AdminUsername and AdminPassword are used by HTTP ACL admin APIs basic auth.
-	// Empty credentials disable ACL admin routes.
-	AdminUsername string `yaml:"admin_username" env:"PLUGINS_ACL_ADMIN_USERNAME" env-default:""`
-	AdminPassword string `yaml:"admin_password" env:"PLUGINS_ACL_ADMIN_PASSWORD" env-default:""`
+	AdminUsername  string        `yaml:"admin_username" env:"PLUGINS_ACL_ADMIN_USERNAME" env-default:""`
+	AdminPassword  string        `yaml:"admin_password" env:"PLUGINS_ACL_ADMIN_PASSWORD" env-default:""`
 }
 
 // CustomPlugin 自定义插件配置
 type CustomPlugin struct {
-	Name    string                 `yaml:"name"`    // 插件名称
-	Enabled bool                   `yaml:"enabled"` // 是否启用
-	Config  map[string]interface{} `yaml:"config"`  // 插件配置
+	Name    string                 `yaml:"name"`
+	Enabled bool                   `yaml:"enabled"`
+	Config  map[string]interface{} `yaml:"config"`
 }
 
 // GetDefaultPlugins 获取默认插件配置
 func GetDefaultPlugins() Plugins {
 	return Plugins{
-		Metric: MetricPlugin{
-			Enabled: true, // 默认启用监控插件
-		},
+		Metric: MetricPlugin{Enabled: true},
 		Auth: AuthPlugin{
-			Enabled: false, // 默认禁用认证插件
-			Auth: AuthConfig{
+			Enabled:        false,
+			AllowAnonymous: false,
+			ConnectTimeout: 5,
+			Packet: AuthPacketConfig{
 				Enabled: false,
-				Timeout: 5, // 默认5秒
+				Timeout: 5,
 			},
 		},
 		ACL: ACLPlugin{
@@ -93,8 +99,12 @@ func GetDefaultPlugins() Plugins {
 			DefaultDeny:    true,
 			KeyStoreKey:    "acl:rules",
 			ReloadInterval: 0,
-			AdminUsername:  "",
-			AdminPassword:  "",
+		},
+		SysTopic: SysTopicPlugin{
+			Enabled:          false,
+			QoS:              1,
+			QueueSize:        10000,
+			PublishTimeoutMS: 200,
 		},
 		Custom: []CustomPlugin{},
 	}

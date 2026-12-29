@@ -14,6 +14,7 @@ type Message struct {
 	SendClientID  string
 	OwnerToken    string
 	MessageID     uuid.UUID
+	FreshQoS1ID   bool `json:"-"` // True only on the call that allocated this connection-local ID.
 	PacketID      string
 	AckReasonCode byte
 	// ControlPacket is the complete MQTT control packet, used for serialization

@@ -8,7 +8,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -23,8 +22,8 @@ import (
 	"time"
 
 	"github.com/BAN1ce/skyTree/config"
-	"github.com/BAN1ce/skyTree/internal/broker/acl"
 	inner_cluster "github.com/BAN1ce/skyTree/internal/clusterhealth"
+	"github.com/BAN1ce/skyTree/internal/healthprobe"
 	"github.com/BAN1ce/skyTree/logger"
 	"github.com/gin-gonic/gin"
 )
@@ -81,94 +80,133 @@ func TestApplyGinConfigAllowsConsoleOutputWhenConfigured(t *testing.T) {
 	}
 }
 
-func TestRouteHealthReturnsOK(t *testing.T) {
+func TestAPIPprofRouteRequiresExplicitEnable(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	logger.LoadForTest()
-	a := NewAPI(":0", nil)
-	a.httpServer = gin.New()
-	a.route()
 
-	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	disabled := NewAPIWithConfig(":0", nil, config.TLS{}, config.Log{}, config.DefaultShutdownConfig())
+	disabled.httpServer = gin.New()
+	disabled.route()
 	rec := httptest.NewRecorder()
-	a.httpServer.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected /health to return 200, got %d", rec.Code)
-	}
-}
-
-func TestRouteHealthProbeEndpointsReturnOK(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	logger.LoadForTest()
-
-	a := NewAPI(":0", nil)
-	a.httpServer = gin.New()
-	a.route()
-
-	for _, path := range []string{"/health/liveness", "/health/readiness", "/health/startup"} {
-		req := httptest.NewRequest(http.MethodGet, path, nil)
-		rec := httptest.NewRecorder()
-		a.httpServer.ServeHTTP(rec, req)
-
-		if rec.Code != http.StatusOK {
-			t.Fatalf("expected %s to return 200, got %d", path, rec.Code)
-		}
-
-		var payload map[string]any
-		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
-			t.Fatalf("decode %s response: %v", path, err)
-		}
-		if payload["status"] != "ok" {
-			t.Fatalf("expected %s status ok, got %#v", path, payload["status"])
-		}
-	}
-}
-
-func TestACLRoutesDisabledWhenCredentialsMissing(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	logger.LoadForTest()
-
-	a := NewAPI(":0", &Component{
-		ACLManager: &acl.Manager{},
-	})
-	a.httpServer = gin.New()
-	a.route()
-
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/acl/ruleset", nil)
-	rec := httptest.NewRecorder()
-	a.httpServer.ServeHTTP(rec, req)
-
+	disabled.httpServer.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/debug/pprof/", nil))
 	if rec.Code != http.StatusNotFound {
-		t.Fatalf("expected disabled ACL route to return 404, got %d", rec.Code)
+		t.Fatalf("pprof default status = %d, want 404", rec.Code)
+	}
+
+	enabled := NewAPIWithConfig(
+		":0",
+		nil,
+		config.TLS{},
+		config.Log{},
+		config.DefaultShutdownConfig(),
+		config.Observability{MetricsEnabled: true, PprofEnabled: true},
+	)
+	enabled.httpServer = gin.New()
+	enabled.route()
+	rec = httptest.NewRecorder()
+	enabled.httpServer.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/debug/pprof/", nil))
+	if rec.Code == http.StatusNotFound {
+		t.Fatalf("pprof enabled status = %d, want route to be registered", rec.Code)
 	}
 }
 
-func TestACLRoutesRequireBasicAuthWhenEnabled(t *testing.T) {
+func TestRouteHealthProbeEndpoints(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	logger.LoadForTest()
 
-	a := NewAPI(":0", &Component{
-		ACLManager:       &acl.Manager{},
-		ACLAdminUsername: "admin",
-		ACLAdminPassword: "secret",
-	})
+	started := true
+	evaluator := healthprobe.NewEvaluator(
+		func() bool { return started },
+		func() bool { return false },
+		true,
+		fakeClusterHealthProvider{
+			all: map[uint64]*inner_cluster.ClusterHealthInfo{
+				1: {Status: inner_cluster.HealthStatusHealthy},
+			},
+		},
+	)
+
+	a := NewAPI(":0", &Component{HealthProbe: evaluator})
+	a.httpServer = gin.New()
+	a.route()
+
+	tests := []struct {
+		path       string
+		wantStatus int
+		wantBody   string
+	}{
+		{path: "/health/liveness", wantStatus: http.StatusOK, wantBody: "ok"},
+		{path: "/health/readiness", wantStatus: http.StatusOK, wantBody: "ok"},
+		{path: "/health/startup", wantStatus: http.StatusOK, wantBody: "ok"},
+		{path: "/health", wantStatus: http.StatusOK, wantBody: "ok"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tt.path, nil)
+			rec := httptest.NewRecorder()
+			a.httpServer.ServeHTTP(rec, req)
+			if rec.Code != tt.wantStatus {
+				t.Fatalf("expected %s to return %d, got %d body=%s", tt.path, tt.wantStatus, rec.Code, rec.Body.String())
+			}
+			var payload map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+				t.Fatalf("decode %s response: %v", tt.path, err)
+			}
+			if payload["status"] != tt.wantBody {
+				t.Fatalf("expected %s status %q, got %#v", tt.path, tt.wantBody, payload["status"])
+			}
+		})
+	}
+
+	started = false
+	req := httptest.NewRequest(http.MethodGet, "/health/startup", nil)
+	rec := httptest.NewRecorder()
+	a.httpServer.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected startup probe 503 when not started, got %d", rec.Code)
+	}
+}
+
+func TestRouteHealthReadinessFailsWhenClusterUnhealthy(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	logger.LoadForTest()
+
+	evaluator := healthprobe.NewEvaluator(
+		func() bool { return true },
+		func() bool { return false },
+		true,
+		fakeClusterHealthProvider{
+			all: map[uint64]*inner_cluster.ClusterHealthInfo{
+				1: {Status: inner_cluster.HealthStatusUnhealthy},
+			},
+		},
+	)
+	a := NewAPI(":0", &Component{HealthProbe: evaluator})
+	a.httpServer = gin.New()
+	a.route()
+
+	req := httptest.NewRequest(http.MethodGet, "/health/readiness", nil)
+	rec := httptest.NewRecorder()
+	a.httpServer.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected readiness 503, got %d", rec.Code)
+	}
+}
+
+func TestACLRoutesAreNotRegisteredByBaseBroker(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	logger.LoadForTest()
+
+	a := NewAPI(":0", &Component{})
 	a.httpServer = gin.New()
 	a.route()
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/acl/ruleset", nil)
 	rec := httptest.NewRecorder()
 	a.httpServer.ServeHTTP(rec, req)
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("expected unauthorized without auth header, got %d", rec.Code)
-	}
-
-	reqWithAuth := httptest.NewRequest(http.MethodGet, "/api/v1/acl/ruleset", nil)
-	token := base64.StdEncoding.EncodeToString([]byte("admin:secret"))
-	reqWithAuth.Header.Set("Authorization", "Basic "+token)
-	recWithAuth := httptest.NewRecorder()
-	a.httpServer.ServeHTTP(recWithAuth, reqWithAuth)
-	if recWithAuth.Code != http.StatusInternalServerError {
-		t.Fatalf("expected ACL handler execution after auth (500 for empty manager), got %d", recWithAuth.Code)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected base broker to omit ACL admin routes, got %d", rec.Code)
 	}
 }
 
@@ -215,7 +253,7 @@ func TestAPIStartWithTLSEnabledServesHTTPSOnly(t *testing.T) {
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // test self-signed cert
 		},
 	}
-	resp, err := httpsClient.Get("https://" + addr + "/health")
+	resp, err := httpsClient.Get("https://" + addr + "/health/liveness")
 	if err != nil {
 		cancel()
 		t.Fatalf("https health request failed: %v", err)
@@ -223,7 +261,7 @@ func TestAPIStartWithTLSEnabledServesHTTPSOnly(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		cancel()
-		t.Fatalf("expected https /health 200, got %d", resp.StatusCode)
+		t.Fatalf("expected https /health/liveness 200, got %d", resp.StatusCode)
 	}
 
 	httpClient := &http.Client{Timeout: 2 * time.Second}
@@ -331,6 +369,26 @@ func (f fakeClusterHealthProvider) GetAllHealthStatus() map[uint64]*inner_cluste
 func (f fakeClusterHealthProvider) GetHealthStatus(clusterID uint64) (*inner_cluster.ClusterHealthInfo, bool) {
 	v, ok := f.all[clusterID]
 	return v, ok
+}
+
+func (f fakeClusterHealthProvider) IsAllHealthy() bool {
+	return f.allHealthy()
+}
+
+func (f fakeClusterHealthProvider) IsReady() bool {
+	return f.allHealthy()
+}
+
+func (f fakeClusterHealthProvider) allHealthy() bool {
+	if len(f.all) == 0 {
+		return false
+	}
+	for _, status := range f.all {
+		if status == nil || status.Status != inner_cluster.HealthStatusHealthy {
+			return false
+		}
+	}
+	return true
 }
 
 type fakeClusterOverviewProvider struct {

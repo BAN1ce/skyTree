@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -60,7 +61,7 @@ func TestBrokerCloseRemovesNodeFromClusterState(t *testing.T) {
 		},
 	}
 
-	_ = b.Close()
+	_ = b.Close(context.Background())
 
 	if state.removeCalls != 1 {
 		t.Fatalf("expected one RemoveNode call, got %d", state.removeCalls)
@@ -86,7 +87,7 @@ func TestBrokerCloseIgnoresRemoveNodeError(t *testing.T) {
 		},
 	}
 
-	_ = b.Close()
+	_ = b.Close(context.Background())
 
 	if state.removeCalls != 1 {
 		t.Fatalf("expected one RemoveNode call, got %d", state.removeCalls)
@@ -169,11 +170,18 @@ func (c *expiringSessionCenter) DeleteExpiredSessions(context.Context, int64) ([
 }
 
 type brokerExpirySubCenter struct {
-	deleted []string
+	deleted   []string
+	deleteErr error
 }
 
 func (s *brokerExpirySubCenter) CreateSub(context.Context, *proto_topic.SubRequest) (*proto_topic.SubResponse, error) {
 	return &proto_topic.SubResponse{}, nil
+}
+
+func (s *brokerExpirySubCenter) ApplyClientStateTransition(context.Context, *proto_topic.ApplyClientStateTransitionRequest) (*proto_topic.ApplyClientStateTransitionResponse, error) {
+	return &proto_topic.ApplyClientStateTransitionResponse{
+		Status: proto_topic.ClientStateTransitionApplyStatus_CLIENT_STATE_TRANSITION_APPLIED,
+	}, nil
 }
 
 func (s *brokerExpirySubCenter) DeleteSub(context.Context, *proto_topic.UnSubRequest) (*proto_topic.UnSubResponse, error) {
@@ -191,6 +199,11 @@ func (s *brokerExpirySubCenter) GetAllMatchTopicsForWildTopic(context.Context, *
 func (s *brokerExpirySubCenter) DeleteClient(_ context.Context, req *proto_topic.DeleteClientRequest) (*proto_topic.DeleteClientResponse, error) {
 	s.deleted = append(s.deleted, req.GetClientID())
 	return &proto_topic.DeleteClientResponse{Success: true}, nil
+}
+
+func (s *brokerExpirySubCenter) ForceDeleteClient(_ context.Context, clientID string) error {
+	s.deleted = append(s.deleted, clientID)
+	return s.deleteErr
 }
 
 func (s *brokerExpirySubCenter) DeleteTopic(context.Context, *proto_topic.DeleteTopicRequest) (*proto_topic.DeleteTopicResponse, error) {
@@ -222,13 +235,14 @@ func (s *brokerExpirySubCenter) GetShareGroupMembers(context.Context, *proto_top
 }
 
 type brokerExpiryCursorStore struct {
-	deleted []string
+	deleted   []string
+	deleteErr error
 }
 
 var _ delivery.CursorStore = (*brokerExpiryCursorStore)(nil)
 var _ delivery.ClientStateDeleter = (*brokerExpiryCursorStore)(nil)
 
-func (s *brokerExpiryCursorStore) ReadCursor(context.Context, string) (*brokerstore.DeliveryCursor, error) {
+func (s *brokerExpiryCursorStore) ReadCursor(context.Context, brokerstore.DeliveryCursorReadRequest) (*brokerstore.DeliveryCursor, error) {
 	return nil, nil
 }
 
@@ -236,7 +250,7 @@ func (s *brokerExpiryCursorStore) AdvanceCursor(context.Context, brokerstore.Del
 	return nil
 }
 
-func (s *brokerExpiryCursorStore) ReadTasks(context.Context, string, time.Time, uuid.UUID, int) ([]*brokerstore.DeliveryTask, error) {
+func (s *brokerExpiryCursorStore) ReadTasks(context.Context, brokerstore.DeliveryReadRequest) ([]*brokerstore.DeliveryTask, error) {
 	return nil, nil
 }
 
@@ -246,10 +260,10 @@ func (s *brokerExpiryCursorStore) LoadMessagePayload(context.Context, uuid.UUID)
 
 func (s *brokerExpiryCursorStore) DeleteClientState(_ context.Context, clientID string) error {
 	s.deleted = append(s.deleted, clientID)
-	return nil
+	return s.deleteErr
 }
 
-func TestBrokerDeleteExpiredSessionsCleansSubscriptionsAndDeliveryState(t *testing.T) {
+func TestBrokerDeleteExpiredSessionsCleansDeliveryState(t *testing.T) {
 	center := &expiringSessionCenter{deleted: []string{"client-a", "client-b"}}
 	subCenter := &brokerExpirySubCenter{}
 	cursorStore := &brokerExpiryCursorStore{}
@@ -263,12 +277,26 @@ func TestBrokerDeleteExpiredSessionsCleansSubscriptionsAndDeliveryState(t *testi
 
 	b.deleteExpiredSessionsOnce(context.Background(), time.Now())
 
-	if got, want := subCenter.deleted, []string{"client-a", "client-b"}; len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
-		t.Fatalf("deleted subscriptions = %v, want %v", got, want)
+	if got := subCenter.deleted; len(got) != 0 {
+		t.Fatalf("expired cleanup must not force-delete subscriptions without epoch, got %v", got)
 	}
 	if got, want := cursorStore.deleted, []string{"client-a", "client-b"}; len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
 		t.Fatalf("deleted delivery states = %v, want %v", got, want)
 	}
+}
+
+func TestBrokerDerivedDeletionFailureDoesNotBlockExpiryProgress(t *testing.T) {
+	center := &expiringSessionCenter{deleted: []string{"client-a"}}
+	subCenter := &brokerExpirySubCenter{}
+	cursorStore := &brokerExpiryCursorStore{deleteErr: errors.New("delivery store unavailable")}
+	b := &Broker{state: brokerStateCenters{sessionCenter: center, subCenter: subCenter}, delivery: brokerDeliveryResources{cursorStore: cursorStore}}
+
+	b.deleteExpiredSessionsOnce(context.Background(), time.Now())
+	if got := cursorStore.deleted; len(got) != 1 || got[0] != "client-a" {
+		t.Fatalf("delivery cleanup attempts = %v, want client-a", got)
+	}
+	cursorStore.deleteErr = nil
+	b.deleteExpiredSessionsOnce(context.Background(), time.Now())
 }
 
 func TestBrokerCallTimeoutPreservesOutgoingUnfinished(t *testing.T) {
@@ -401,13 +429,16 @@ func TestBrokerCallRetryIgnoresInvalidTask(t *testing.T) {
 
 func TestBrokerCloseDrainsWillMessages(t *testing.T) {
 	b := &Broker{
+		config: brokerConfigSet{
+			shutdown: config.ShutdownWithDefaults(config.Shutdown{}),
+		},
 		runtime: brokerRuntimeState{cancel: func() {}},
 		clients: brokerClientResources{manager: client.NewManager()},
 		will:    brokerWillResources{messageChan: make(chan *brokerpublish.Message, 2)},
 	}
 	b.will.messageChan <- &brokerpublish.Message{}
 
-	if err := b.Close(); err != nil {
+	if err := b.Close(context.Background()); err != nil {
 		t.Fatalf("Close returned error: %v", err)
 	}
 	if pending := len(b.will.messageChan); pending != 0 {
@@ -418,6 +449,9 @@ func TestBrokerCloseDrainsWillMessages(t *testing.T) {
 func TestListenWillMessageDrainsAfterContextCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	b := &Broker{
+		config: brokerConfigSet{
+			shutdown: config.ShutdownWithDefaults(config.Shutdown{}),
+		},
 		runtime: brokerRuntimeState{ctx: ctx},
 		will:    brokerWillResources{messageChan: make(chan *brokerpublish.Message, 2)},
 	}
@@ -438,5 +472,33 @@ func TestListenWillMessageDrainsAfterContextCancel(t *testing.T) {
 	}
 	if pending := len(b.will.messageChan); pending != 0 {
 		t.Fatalf("expected will message channel drained after context cancel, pending=%d", pending)
+	}
+}
+
+func TestShutdownClosesAllClientsBeforeReturning(t *testing.T) {
+	logger.LoadForTest()
+	for _, clustered := range []bool{false, true} {
+		manager := client.NewManager()
+		b := &Broker{clients: brokerClientResources{manager: manager}}
+		b.config.cluster.Enable = clustered
+		var peers []net.Conn
+		for range 67 {
+			serverConn, peer := net.Pipe()
+			t.Cleanup(func() { _ = peer.Close(); _ = serverConn.Close() })
+			c := client.NewClient(serverConn)
+			c.ID = uuid.NewString()
+			manager.AddClient(c.ID, c)
+			peers = append(peers, peer)
+		}
+		b.broadcastServerShuttingDown()
+		if n := len(manager.Snapshot()); n != 0 {
+			t.Fatalf("cluster=%v: %d clients still registered", clustered, n)
+		}
+		for _, peer := range peers {
+			_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+			if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+				t.Fatalf("cluster=%v: expected closed connection, got %v", clustered, err)
+			}
+		}
 	}
 }

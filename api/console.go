@@ -32,7 +32,7 @@ type ConsoleProvider interface {
 
 type ConsoleSummary struct {
 	Timestamp       time.Time                      `json:"timestamp"`
-	ServerPort      int                            `json:"server_port"`
+	OpenAPIAddr     string                         `json:"openapi_addr"`
 	ClusterEnabled  bool                           `json:"cluster_enabled"`
 	OnlineClients   int                            `json:"online_clients"`
 	StorageDriver   string                         `json:"storage_driver"`
@@ -424,7 +424,7 @@ func (h *consoleHandler) runClusterNodeAction(c *gin.Context) {
 	}
 	req.Action = strings.ToLower(strings.TrimSpace(req.Action))
 	switch req.Action {
-	case "start", "stop", "restart", "join":
+	case "join", "decommission":
 	default:
 		writeBadRequest(c, errors.New("unsupported cluster node action"))
 		return

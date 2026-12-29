@@ -11,6 +11,9 @@ import (
 // WriteSnapshot 将完整内存订阅状态序列化到 writer。
 // 导出该方法是为了让状态机层委托快照逻辑，而不直接访问私有字段。
 func (t *MemorySubCenter) WriteSnapshot(writer io.Writer) error {
+	// clientStates 与订阅树必须来自同一一致快照，否则恢复后可能把旧订阅挂到新 epoch。
+	t.stateMux.RLock()
+	defer t.stateMux.RUnlock()
 	t.shardMux.RLock()
 	keys := make([]string, 0, len(t.shards))
 	for k := range t.shards {
@@ -29,11 +32,35 @@ func (t *MemorySubCenter) WriteSnapshot(writer io.Writer) error {
 	}()
 
 	snapshot := &proto2.ClusterSub{
-		Cluster:           make(map[string]*proto2.SubCore, len(keys)),
-		ClientOwnerTokens: t.copyOwnerTokens(),
+		Cluster:      make(map[string]*proto2.SubCore, len(keys)),
+		ClientStates: make(map[string]*proto2.ClientState, len(t.clientStates)),
 	}
 	for _, k := range keys {
-		snapshot.Cluster[k] = t.shards[k].sub.core
+		core := t.shards[k].sub.core
+		if t.local {
+			// 从持久订阅重建树，避免保留临时主题路径、空节点和反向索引。
+			filtered, err := t.durableShard(core)
+			if err != nil {
+				return err
+			}
+			if filtered == nil {
+				continue
+			}
+			core = filtered
+		}
+		snapshot.Cluster[k] = core
+	}
+	for clientID, state := range t.clientStates {
+		if state == nil || state.temporary {
+			continue
+		}
+		snapshot.ClientStates[clientID] = &proto2.ClientState{
+			OwnerToken:                      state.ownerToken,
+			StateEpoch:                      state.stateEpoch,
+			LastTransitionID:                state.lastTransition,
+			LastTransitionCreatedAtUnixNano: state.lastCreatedAt,
+			Active:                          state.active,
+		}
 	}
 	data, err := proto.Marshal(snapshot)
 	if err != nil {
@@ -59,21 +86,25 @@ func (t *MemorySubCenter) RecoverSnapshot(reader io.Reader) error {
 	for k, v := range clusterSub.GetCluster() {
 		newShards[k] = &subShard{sub: NewSubCoreFromProto(v)}
 	}
+	t.stateMux.Lock()
+	defer t.stateMux.Unlock()
 	t.shardMux.Lock()
 	t.shards = newShards
 	t.shardMux.Unlock()
 
-	// 从快照恢复 owner token；旧快照没有该字段时重新初始化空 map。
-	t.ownerMux.Lock()
-	if clusterSub.GetClientOwnerTokens() != nil {
-		t.clientOwnerTokens = make(map[string]string, len(clusterSub.GetClientOwnerTokens()))
-		for k, v := range clusterSub.GetClientOwnerTokens() {
-			t.clientOwnerTokens[k] = v
+	t.clientStates = make(map[string]*protoClientState, len(clusterSub.GetClientStates()))
+	for clientID, state := range clusterSub.GetClientStates() {
+		if state == nil {
+			continue
 		}
-	} else {
-		t.clientOwnerTokens = make(map[string]string, 1024)
+		t.clientStates[clientID] = &protoClientState{
+			ownerToken:     state.GetOwnerToken(),
+			stateEpoch:     state.GetStateEpoch(),
+			lastTransition: state.GetLastTransitionID(),
+			lastCreatedAt:  state.GetLastTransitionCreatedAtUnixNano(),
+			active:         state.GetActive(),
+		}
 	}
-	t.ownerMux.Unlock()
 
 	t.rebuildClientIndexFromShards()
 	return nil

@@ -18,20 +18,50 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Validate config files
-        run: make test-configs
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest
 
-      - name: Run short tests
-        run: make test-short
+      - name: Run CI gate
+        run: make ci
 
-      - name: Run race tests (core packages)
-        run: make test-race-core
-
-  docker-build:
+  version-injection:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Build Docker image
-        run: docker build -t skytree:test .
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build binary with version ldflags
+        run: |
+          set -euo pipefail
+          COMMIT="$(git rev-parse --short HEAD)"
+          DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          PKG=github.com/BAN1ce/skyTree/internal/version
+          CGO_ENABLED=0 go build -trimpath \
+            -ldflags "-s -w -X ${PKG}.Version=ci-test -X ${PKG}.GitCommit=${COMMIT} -X ${PKG}.ReleaseDate=${DATE} -X ${PKG}.BuildTime=${DATE}" \
+            -o skytree ./cmd/main.go
+
+      - name: Assert version metadata is injected
+        run: |
+          set -euo pipefail
+          OUT="$(./skytree --version)"
+          echo "$OUT"
+          echo "$OUT" | grep -q "git_commit: " || { echo "git_commit not injected"; exit 1; }
+          echo "$OUT" | grep -q "release_date: " || { echo "release_date not injected"; exit 1; }
+
+      - name: Build release Docker image (no push)
+        run: |
+          set -euo pipefail
+          # Mirror GoReleaser's clean build context (the repo .dockerignore
+          # excludes the root `skytree` binary, and GoReleaser supplies the
+          # binary plus extra_files in a temp context).
+          ctx="$(mktemp -d)"
+          cp Dockerfile.release "$ctx/"
+          cp skytree "$ctx/"
+          mkdir -p "$ctx/etc"
+          cp etc/config.yaml "$ctx/etc/config.yaml"
+          docker build -f "$ctx/Dockerfile.release" -t skytree:ci-test "$ctx"

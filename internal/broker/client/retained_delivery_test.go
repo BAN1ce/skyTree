@@ -10,6 +10,7 @@ import (
 
 	"github.com/BAN1ce/skyTree/config"
 	"github.com/BAN1ce/skyTree/internal/broker/retain"
+	"github.com/BAN1ce/skyTree/internal/broker/staterouter"
 	"github.com/BAN1ce/skyTree/logger"
 	brokerstore "github.com/BAN1ce/skyTree/pkg/brokerapi/persistence"
 	packets "github.com/BAN1ce/skyTree/pkg/mqtt5"
@@ -49,15 +50,12 @@ func TestRetainedSubscriptionOptionsFilterNoLocalSelfMatches(t *testing.T) {
 		},
 	}
 
-	qos, rap, subIDs, ok := NewClientHandler(c).getRetainedMessageSubscriptionOptions(context.Background(), "a/b", "c1")
+	qos, subIDs, ok := NewClientHandler(c).getRetainedMessageSubscriptionOptions(context.Background(), "a/b", "c1")
 	if !ok {
 		t.Fatal("expected remaining retained subscription match")
 	}
 	if qos != 1 {
 		t.Fatalf("expected QoS from remaining subscription, got %d", qos)
-	}
-	if !rap {
-		t.Fatal("expected default RAP true")
 	}
 	if len(subIDs) != 1 || subIDs[0] != 20 {
 		t.Fatalf("expected only remaining subscription id [20], got %v", subIDs)
@@ -78,7 +76,7 @@ func TestRetainedSubscriptionOptionsDropWhenAllSelfMatchesNoLocal(t *testing.T) 
 		},
 	}
 
-	_, _, _, ok := NewClientHandler(c).getRetainedMessageSubscriptionOptions(context.Background(), "a/b", "c1")
+	_, _, ok := NewClientHandler(c).getRetainedMessageSubscriptionOptions(context.Background(), "a/b", "c1")
 	if ok {
 		t.Fatal("expected all retained matches to be filtered by NoLocal")
 	}
@@ -127,7 +125,7 @@ func TestSendRetainedQoS1RegistersOutgoingInflight(t *testing.T) {
 	if msg := handler.getRetainMessage("a/b"); msg == nil || msg.GetControlPacket() == nil {
 		t.Fatal("expected retained message to convert to publish")
 	}
-	if _, _, _, ok := handler.getRetainedMessageSubscriptionOptions(context.Background(), "a/b", "publisher"); !ok {
+	if _, _, ok := handler.getRetainedMessageSubscriptionOptions(context.Background(), "a/b", "publisher"); !ok {
 		t.Fatal("expected retained subscription options")
 	}
 
@@ -160,7 +158,7 @@ func TestSendRetainedQoS1RegistersOutgoingInflight(t *testing.T) {
 	}
 }
 
-func TestSendRetainedAppliesRetainAsPublishedFalse(t *testing.T) {
+func TestSendRetainedKeepsRetainWithRAPFalse(t *testing.T) {
 	initClientPackageConfig(t)
 	logger.Logger = &logger.SkyLogger{Logger: zerolog.New(io.Discard)}
 
@@ -206,8 +204,8 @@ func TestSendRetainedAppliesRetainAsPublishedFalse(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected PUBLISH, got %T", cp.Content)
 	}
-	if pub.Retain {
-		t.Fatal("expected RAP=false retained replay to clear retain flag")
+	if !pub.Retain {
+		t.Fatal("new subscription must receive retained replay with RETAIN=1 even with RAP=false")
 	}
 	if string(pub.Payload) != "retained" {
 		t.Fatalf("payload = %q, want retained", pub.Payload)
@@ -258,7 +256,7 @@ func TestSendRetainedAfterSubscribeSkipsWhenRetainUnavailable(t *testing.T) {
 
 	NewClientHandler(c).sendRetainedAfterSubscribe(context.Background(), &packets.Subscribe{
 		Subscriptions: []packets.SubOptions{{Topic: "a/b"}},
-	}, nil)
+	})
 
 	if conn.Len() != 0 {
 		t.Fatalf("expected retained publish to be skipped when RetainAvailable=0, wrote %d bytes", conn.Len())
@@ -301,12 +299,13 @@ func TestSendRetainedAfterSubscribeRetainHandlingIfNewDoesNotDuplicateInSingleSu
 		},
 	}
 
-	NewClientHandler(c).sendRetainedAfterSubscribe(context.Background(), &packets.Subscribe{
+	result := buildSubAckReasons(&packets.Suback{}, &packets.Subscribe{
 		Subscriptions: []packets.SubOptions{
 			{Topic: "a/b", RetainHandling: packets.RetainSendOnSubscribeIfNew},
 			{Topic: "a/b", RetainHandling: packets.RetainSendOnSubscribeIfNew},
 		},
-	}, map[string]bool{})
+	}, []byte{0, 0}, &staterouter.SubscribeResponse{GrantedQoS: []int32{0, 0}, Created: []bool{true, false}}, nil)
+	NewClientHandler(c).sendRetainedAfterSubscribe(context.Background(), &packets.Subscribe{Subscriptions: result.retained})
 
 	reader := bytes.NewReader(conn.Bytes())
 	packetCount := 0

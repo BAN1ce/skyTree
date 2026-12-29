@@ -6,18 +6,15 @@ import (
 	packets "github.com/BAN1ce/skyTree/pkg/mqtt5"
 )
 
-// AuthProvider 认证提供者接口
-// 用于抽象不同的认证实现（HTTP、gRPC、插件等）
+// AuthProvider 抽象 MQTT5 AUTH 报文认证提供者。
+//
+// 实现可以调用 HTTP、gRPC 或插件后端，但必须在 ctx 超时内返回可写回客户端的 AUTH 响应。
 type AuthProvider interface {
-	// Authenticate 执行认证请求
-	// ctx: 上下文，用于超时控制
-	// clientID: 客户端ID
-	// auth: 接收到的AUTH报文
-	// 返回: 响应AUTH报文和错误
+	// Authenticate 执行认证请求并返回下一步 AUTH 报文。
 	Authenticate(ctx context.Context, clientID string, auth *packets.Auth) (*packets.Auth, error)
 }
 
-// ProviderType 提供者类型
+// ProviderType 表示认证 provider 的配置类型。
 type ProviderType string
 
 const (
@@ -26,7 +23,7 @@ const (
 	ProviderTypePlugin ProviderType = "plugin"
 )
 
-// ValidateTimeout 验证并限制超时时间，最大值为10秒
+// ValidateTimeout 验证并限制外部认证调用超时时间，最大值为 10 秒。
 func ValidateTimeout(timeoutSeconds int) int {
 	const maxTimeout = 10
 	if timeoutSeconds <= 0 {

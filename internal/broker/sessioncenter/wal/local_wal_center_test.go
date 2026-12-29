@@ -24,14 +24,13 @@ func TestLocalWALCenter_RestartRecovery(t *testing.T) {
 	require.NoError(t, err)
 
 	ctx := context.TODO()
-	_, err = c1.OpenSessionForConnect(ctx, &proto_session.OpenSessionForConnectRequest{
-		ClientID: "c1",
+	_, err = c1.AcquireSessionStateForConnect(ctx, &proto_session.AcquireSessionStateForConnectRequest{
+		ClientID:              "c1",
+		SessionExpiryInterval: 60,
+		NowUnixNano:           time.Unix(10, 0).UnixNano(),
 		WillMessage: &proto_session.WillMessage{
 			Topic: "will/topic",
 		},
-	})
-	require.NoError(t, err)
-	_, err = c1.TakeOverSessionOwner(ctx, &proto_session.TakeOverSessionOwnerRequest{
 		Owner: &proto_session.SessionOwner{
 			ClientID:   "c1",
 			NodeID:     1,
@@ -100,6 +99,38 @@ func TestLocalWALCenter_RestartRecovery(t *testing.T) {
 	require.False(t, ownerResp2.GetOwner().GetOnline())
 }
 
+func TestLocalWALCenter_RestartRecoveryDoesNotPreserveConnectGate(t *testing.T) {
+	if logger.Logger == nil {
+		logger.Logger = &logger.SkyLogger{Logger: zerolog.New(io.Discard)}
+	}
+	ctx := context.Background()
+	baseDir := filepath.Join(t.TempDir(), "session_center")
+
+	first, err := NewLocalWALCenter(baseDir, 0, 10000)
+	require.NoError(t, err)
+	acquired, err := first.AcquireSessionStateForConnect(ctx, &proto_session.AcquireSessionStateForConnectRequest{
+		ClientID: "c1",
+		Owner: &proto_session.SessionOwner{
+			ClientID: "c1", NodeID: 1, OwnerToken: "owner-1", Online: true,
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, acquired.GetTransition())
+	require.NoError(t, first.Close())
+
+	recovered, err := NewLocalWALCenter(baseDir, 0, 10000)
+	require.NoError(t, err)
+	defer func() { _ = recovered.Close() }()
+	next, err := recovered.AcquireSessionStateForConnect(ctx, &proto_session.AcquireSessionStateForConnectRequest{
+		ClientID: "c2",
+		Owner: &proto_session.SessionOwner{
+			ClientID: "c2", NodeID: 1, OwnerToken: "owner-2", Online: true,
+		},
+	})
+	require.NoError(t, err)
+	require.Greater(t, next.GetSession().GetStateEpoch(), acquired.GetSession().GetStateEpoch())
+}
+
 func TestLocalWALCenter_DeleteExpiredSessionsPersistsDeletion(t *testing.T) {
 	if logger.Logger == nil {
 		logger.Logger = &logger.SkyLogger{Logger: zerolog.New(io.Discard)}
@@ -110,10 +141,13 @@ func TestLocalWALCenter_DeleteExpiredSessionsPersistsDeletion(t *testing.T) {
 
 	c1, err := NewLocalWALCenter(baseDir, 0, 10000)
 	require.NoError(t, err)
-	_, err = c1.OpenSessionForConnect(ctx, &proto_session.OpenSessionForConnectRequest{
+	_, err = c1.AcquireSessionStateForConnect(ctx, &proto_session.AcquireSessionStateForConnectRequest{
 		ClientID:              "expired-a",
 		SessionExpiryInterval: 1,
 		NowUnixNano:           now,
+		Owner: &proto_session.SessionOwner{
+			ClientID: "expired-a", NodeID: 1, OwnerToken: "owner-expired", Online: true,
+		},
 	})
 	require.NoError(t, err)
 	require.NoError(t, c1.SaveOfflineState(ctx, &proto_session.SaveOfflineStateRequest{

@@ -8,6 +8,8 @@ import (
 var (
 	prefixTask        = []byte("dq:t:")
 	prefixCursor      = []byte("dq:c:")
+	prefixClientState = []byte("dq:s:")
+	prefixTransition  = []byte("dq:x:")
 	prefixShareTask   = []byte("sq:t:")
 	prefixShareCursor = []byte("sq:c:")
 )
@@ -37,6 +39,20 @@ func cursorKey(clientID string) []byte {
 	b := make([]byte, 0, len(prefixCursor)+len(clientID))
 	b = append(b, prefixCursor...)
 	b = append(b, []byte(clientID)...)
+	return b
+}
+
+func clientStateKey(clientID string) []byte {
+	b := make([]byte, 0, len(prefixClientState)+len(clientID))
+	b = append(b, prefixClientState...)
+	b = append(b, []byte(clientID)...)
+	return b
+}
+
+func transitionKey(transitionID string) []byte {
+	b := make([]byte, 0, len(prefixTransition)+len(transitionID))
+	b = append(b, prefixTransition...)
+	b = append(b, []byte(transitionID)...)
 	return b
 }
 

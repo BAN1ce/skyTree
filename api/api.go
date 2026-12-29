@@ -13,11 +13,10 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/BAN1ce/skyTree/config"
-	"github.com/BAN1ce/skyTree/internal/broker/acl"
 	inner_cluster "github.com/BAN1ce/skyTree/internal/clusterhealth"
+	"github.com/BAN1ce/skyTree/internal/healthprobe"
 	"github.com/BAN1ce/skyTree/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -30,23 +29,23 @@ type API struct {
 	listener   net.Listener
 	listenerMu sync.RWMutex
 
-	tlsConfig config.TLS
-	logConfig config.Log
+	tlsConfig        config.TLS
+	logConfig        config.Log
+	shutdownCfg      config.Shutdown
+	observabilityCfg config.Observability
 
 	component *Component
 }
 
 type Component struct {
-	// Component is kept for backward compatibility.
-	ACLManager       *acl.Manager
-	ACLAdminUsername string
-	ACLAdminPassword string
-	ClusterHealth    ClusterHealthProvider
-	ClusterOverview  ClusterOverviewProvider
-	Console          ConsoleProvider
-	ConsoleEnabled   bool
-	ConsoleUsername  string
-	ConsolePassword  string
+	ClusterHealth   ClusterHealthProvider
+	ClusterOverview ClusterOverviewProvider
+	HealthProbe     *healthprobe.Evaluator
+	Console         ConsoleProvider
+	Runtime         RuntimeProvider
+	ConsoleEnabled  bool
+	ConsoleUsername string
+	ConsolePassword string
 }
 
 type ClusterHealthProvider interface {
@@ -63,15 +62,28 @@ func NewAPI(addr string, component *Component, tlsCfg ...config.TLS) *API {
 	if len(tlsCfg) > 0 {
 		cfg = tlsCfg[0]
 	}
-	return NewAPIWithConfig(addr, component, cfg, config.Log{})
+	return NewAPIWithConfig(addr, component, cfg, config.Log{}, config.DefaultShutdownConfig())
 }
 
-func NewAPIWithConfig(addr string, component *Component, tlsCfg config.TLS, logCfg config.Log) *API {
+func NewAPIWithConfig(
+	addr string,
+	component *Component,
+	tlsCfg config.TLS,
+	logCfg config.Log,
+	shutdownCfg config.Shutdown,
+	observabilityCfg ...config.Observability,
+) *API {
+	observability := config.Observability{MetricsEnabled: true}
+	if len(observabilityCfg) > 0 {
+		observability = config.ObservabilityWithDefaults(observabilityCfg[0])
+	}
 	api := &API{
-		addr:      addr,
-		component: component,
-		tlsConfig: tlsCfg,
-		logConfig: logCfg,
+		addr:             addr,
+		component:        component,
+		tlsConfig:        tlsCfg,
+		logConfig:        logCfg,
+		shutdownCfg:      config.ShutdownWithDefaults(shutdownCfg),
+		observabilityCfg: observability,
 	}
 	return api
 }
@@ -112,7 +124,7 @@ func (a *API) Start(ctx context.Context) error {
 
 	select {
 	case <-ctx.Done():
-		return a.Close()
+		return a.Close(ctx)
 	case err := <-errCh:
 		if err == nil || errors.Is(err, http.ErrServerClosed) || errors.Is(err, net.ErrClosed) {
 			return nil
@@ -189,40 +201,42 @@ func buildAPIServerTLSConfig(cfg config.TLS) (*tls.Config, error) {
 	return tlsCfg, nil
 }
 
-func (a *API) Close() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+func (a *API) Close(ctx context.Context) error {
 	if a.server == nil {
 		return nil
 	}
-	err := a.server.Shutdown(ctx)
+	shutdownCtx, cancel := context.WithTimeout(ctx, config.Budget(ctx, a.shutdownCfg.HTTPStop))
+	defer cancel()
+	err := a.server.Shutdown(shutdownCtx)
 	a.setListener(nil)
 	return err
 }
 
 func (a *API) route() {
 	a.httpServer.GET("/health", func(c *gin.Context) {
-		a.writeHealthProbe(c, "health")
+		a.writeHealthProbe(c, healthprobe.KindHealth)
 	})
 	a.httpServer.GET("/health/liveness", func(c *gin.Context) {
-		a.writeHealthProbe(c, "liveness")
+		a.writeHealthProbe(c, healthprobe.KindLiveness)
 	})
 	a.httpServer.GET("/health/readiness", func(c *gin.Context) {
-		a.writeHealthProbe(c, "readiness")
+		a.writeHealthProbe(c, healthprobe.KindReadiness)
 	})
 	a.httpServer.GET("/health/startup", func(c *gin.Context) {
-		a.writeHealthProbe(c, "startup")
+		a.writeHealthProbe(c, healthprobe.KindStartup)
 	})
 
-	// pprof endpoint
-	a.httpServer.GET("/debug/pprof/*filepath", gin.WrapH(http.DefaultServeMux))
+	if a.observabilityCfg.PprofEnabled {
+		a.httpServer.GET("/debug/pprof/*filepath", gin.WrapH(http.DefaultServeMux))
+	}
 
-	// metrics endpoint
-	a.httpServer.GET("/metrics", gin.WrapH(promhttp.Handler()))
+	if a.observabilityCfg.MetricsEnabled {
+		a.httpServer.GET("/metrics", gin.WrapH(promhttp.Handler()))
+	}
 
 	v1 := a.httpServer.Group("/api/v1")
-	registerACLRoutes(v1, a.component)
 	registerClusterRoutes(v1, a.component)
+	registerRuntimeRoutes(v1, a.component)
 	registerConsoleRoutes(a, v1)
 }
 
@@ -245,9 +259,29 @@ func (a *API) setListener(listener net.Listener) {
 	a.listenerMu.Unlock()
 }
 
-func (a *API) writeHealthProbe(c *gin.Context, probe string) {
-	c.JSON(http.StatusOK, gin.H{
-		"status": "ok",
-		"probe":  probe,
-	})
+func (a *API) writeHealthProbe(c *gin.Context, kind healthprobe.Kind) {
+	if kind == healthprobe.KindLiveness {
+		c.JSON(http.StatusOK, gin.H{
+			"status": "ok",
+			"probe":  kind,
+		})
+		return
+	}
+	if a.component == nil || a.component.HealthProbe == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"status": "not_ready",
+			"probe":  kind,
+			"reason": healthprobe.ReasonHealthCheckerNil,
+		})
+		return
+	}
+	result := a.component.HealthProbe.Evaluate(kind)
+	payload := gin.H{
+		"status": result.Status,
+		"probe":  result.Probe,
+	}
+	if result.Reason != "" {
+		payload["reason"] = result.Reason
+	}
+	c.JSON(result.HTTPStatus, payload)
 }

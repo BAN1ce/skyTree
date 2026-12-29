@@ -44,6 +44,14 @@ func (w *SubCenterWrapper) DeleteSub(ctx context.Context, option *proto.UnSubReq
 	return resp, err
 }
 
+// ApplyClientStateTransition 转发 client 生命周期 transition，并保留明确的幂等/stale 分类。
+func (w *SubCenterWrapper) ApplyClientStateTransition(
+	ctx context.Context,
+	req *proto.ApplyClientStateTransitionRequest,
+) (*proto.ApplyClientStateTransitionResponse, error) {
+	return w.subscribeCenter.ApplyClientStateTransition(ctx, req)
+}
+
 // GetAllMatchTopics 查询匹配发布 topic 的订阅过滤器，并记录读取耗时指标。
 func (w *SubCenterWrapper) GetAllMatchTopics(ctx context.Context, req *proto.GetAllMatchTopicsRequest) (*proto.GetAllMatchTopicsResponse, error) {
 	var (
@@ -82,11 +90,6 @@ func (w *SubCenterWrapper) GetAllMatchClientV2(ctx context.Context, req *proto.G
 // GetSubTree 转发订阅树快照查询。
 func (w *SubCenterWrapper) GetSubTree(ctx context.Context, req *proto.GetSubTreeRequest) (*proto.GetSubTreeResponse, error) {
 	return w.subscribeCenter.GetSubTree(ctx, req)
-}
-
-// SetClientOwnerToken 转发客户端 owner token 设置请求。
-func (w *SubCenterWrapper) SetClientOwnerToken(ctx context.Context, req *proto.SetClientOwnerTokenRequest) (*proto.SetClientOwnerTokenResponse, error) {
-	return w.subscribeCenter.SetClientOwnerToken(ctx, req)
 }
 
 // GetClientSubscriptions 转发客户端订阅列表查询。

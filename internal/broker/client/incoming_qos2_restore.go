@@ -88,10 +88,15 @@ func (c *Client) removeIncomingQoS2Unfinished(ctx context.Context, packetID uint
 	})
 }
 
+// 临时连接的 QoS 2 也需要跨在线 owner 接管。只有支持纯内存进度的单机中心参与，
+// 否则零过期会话仍沿用连接自己的缓存，避免向 Raft 增加写入。
 func (c *Client) shouldPersistIncomingQoS2() bool {
-	return c != nil &&
-		c.component != nil &&
-		c.component.sessionCenter != nil &&
-		c.getID() != "" &&
-		c.sessionExpiryInterval > 0
+	if c == nil || c.component == nil || c.component.sessionCenter == nil || c.getID() == "" {
+		return false
+	}
+	if c.sessionExpiryInterval > 0 {
+		return true
+	}
+	local, ok := c.component.sessionCenter.(interface{ TracksTemporaryQoS2() bool })
+	return ok && local.TracksTemporaryQoS2()
 }

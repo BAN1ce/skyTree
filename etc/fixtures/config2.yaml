@@ -37,8 +37,8 @@ storage:
     write_timeout: 1s
   badger:
     path: "./data/badger"
-server:
-  port: 9527
+openapi:
+  addr: ":9527"
 
 cluster:
   enable: true

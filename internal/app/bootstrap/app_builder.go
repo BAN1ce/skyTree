@@ -7,17 +7,19 @@ import (
 	"io"
 	"time"
 
+	"github.com/BAN1ce/skyTree/config"
 	"github.com/BAN1ce/skyTree/internal/app/brokerruntime"
 	"github.com/BAN1ce/skyTree/internal/app/clusterruntime"
 	"github.com/BAN1ce/skyTree/internal/app/lifecycle"
+	"github.com/BAN1ce/skyTree/internal/app/probestate"
 	"github.com/BAN1ce/skyTree/internal/app/serverruntime"
 	"github.com/BAN1ce/skyTree/internal/app/statecenter"
 	"github.com/BAN1ce/skyTree/internal/app/storeruntime"
-	"github.com/BAN1ce/skyTree/config"
 	"github.com/BAN1ce/skyTree/internal/broker/client"
 	delivery_event "github.com/BAN1ce/skyTree/internal/broker/delivery/event"
 	delivery_notify "github.com/BAN1ce/skyTree/internal/broker/delivery/notify"
 	"github.com/BAN1ce/skyTree/internal/broker/plugin"
+	"github.com/BAN1ce/skyTree/internal/broker/systopic"
 	"github.com/BAN1ce/skyTree/pkg/eventbus"
 	"github.com/kataras/go-events"
 )
@@ -32,6 +34,8 @@ type Config struct {
 	Plugins              *plugin.Plugins
 	EventDriverBinder    EventDriverBinder
 	CriticalStartupGrace time.Duration
+	// ClientManagerReady 在 ClientManager 创建后、Broker 接受连接前回调（嵌入式应用可用于踢线等）。
+	ClientManagerReady func(*client.Manager)
 }
 
 // BuildAppRuntime 按固定启动依赖顺序构建 App 运行时。
@@ -72,7 +76,7 @@ func BuildAppRuntime(ctx context.Context, cfg config.AppConfig, bootstrapCfg Con
 	rollback.Add(resourceClosers...)
 
 	clusterRuntime.BuildClients(cfg, storeRuntime.KeyStore)
-	rollback.Add(clusterRuntime.RaftGRPCClient)
+	rollback.Add(asIOCloser(clusterRuntime.RaftGRPCClient))
 
 	localEventCenter := eventbus.NewEventCenter[*delivery_event.Notify](
 		eventbus.WithListenerQueueCapacity(DefaultEventBusListenerQueueCapacity),
@@ -88,6 +92,8 @@ func BuildAppRuntime(ctx context.Context, cfg config.AppConfig, bootstrapCfg Con
 	if err != nil {
 		return nil, err
 	}
+
+	clusterRuntime.Cluster.BalanceStartupLeaders(ctx, cfg.Cluster.LocalNodeID)
 
 	healthChecker := clusterruntime.BuildHealthChecker(ctx, cfg, clusterRuntime.Cluster, localEvent)
 	if healthChecker != nil {
@@ -108,6 +114,24 @@ func BuildAppRuntime(ctx context.Context, cfg config.AppConfig, bootstrapCfg Con
 		return nil, err
 	}
 
+	clientManager.SetSessionPurger(brokerRuntime.BrokerCore.PurgeSession)
+	if bootstrapCfg.ClientManagerReady != nil {
+		bootstrapCfg.ClientManagerReady(clientManager)
+	}
+
+	// $SYS 客户端生命周期事件发布(可选,通用 broker 能力,无业务语义)。
+	// 必须在服务器开始接受连接之前注入观察者。
+	if cfg.Plugins.SysTopic.Enabled {
+		node := resolveSysNode(cfg)
+		sysPub := systopic.NewPublisher(buildSysTopicConfig(cfg, node), brokerRuntime.BrokerCore)
+		sysPub.Start()
+		clientManager.SetLifecycleObserver(&sysLifecycleObserver{pub: sysPub, node: node})
+		stopSys := closerFunc(func() error { sysPub.Stop(); return nil })
+		resourceClosers = append(resourceClosers, stopSys)
+		rollback.Add(stopSys)
+	}
+
+	probeState := &probestate.State{}
 	serverRuntime, err := serverruntime.Build(serverruntime.Dependencies{
 		Config:           cfg,
 		Broker:           brokerRuntime,
@@ -115,6 +139,7 @@ func BuildAppRuntime(ctx context.Context, cfg config.AppConfig, bootstrapCfg Con
 		Stores:           storeRuntime,
 		StateCenters:     stateRuntime,
 		HealthChecker:    healthChecker,
+		ProbeState:       probeState,
 		LocalEventCenter: localEventCenter,
 		ClientManager:    clientManager,
 	})
@@ -139,6 +164,7 @@ func BuildAppRuntime(ctx context.Context, cfg config.AppConfig, bootstrapCfg Con
 		Broker:           brokerRuntime,
 		Servers:          serverRuntime,
 		HealthChecker:    healthChecker,
+		ProbeState:       probeState,
 		Runner:           runner,
 		resources:        resourceClosers,
 	}, nil
@@ -151,32 +177,37 @@ func buildManagedComponents(
 	brokerRuntime *brokerruntime.Runtime,
 	serverRuntime *serverruntime.Runtime,
 ) []lifecycle.ManagedComponent {
-	return []lifecycle.ManagedComponent{
+	components := []lifecycle.ManagedComponent{
 		{
 			Component:    brokerRuntime.BrokerCore,
 			Critical:     true,
 			StartMode:    lifecycle.StartModeBlocking,
 			StartupGrace: criticalGrace,
 		},
-		{
+	}
+	if serverRuntime.API != nil {
+		components = append(components, lifecycle.ManagedComponent{
 			Component:    serverRuntime.API,
 			Critical:     true,
 			StartMode:    lifecycle.StartModeBlocking,
 			StartupGrace: criticalGrace,
-		},
-		{
+		})
+	}
+	components = append(components,
+		lifecycle.ManagedComponent{
 			Component:    serverRuntime.GRPC,
 			Critical:     true,
 			StartMode:    lifecycle.StartModeBlocking,
 			StartupGrace: criticalGrace,
 		},
-		{
+		lifecycle.ManagedComponent{
 			Component:    clusterRuntime.RaftGRPCClient,
 			Critical:     false,
 			StartMode:    lifecycle.StartModeBlocking,
 			StartupGrace: criticalGrace,
 		},
-	}
+	)
+	return components
 }
 
 // buildResourceClosers 收集 AppRuntime 拥有的底层资源关闭器。

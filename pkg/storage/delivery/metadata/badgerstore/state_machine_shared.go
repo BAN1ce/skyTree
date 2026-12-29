@@ -99,6 +99,37 @@ func (s *DeliveryStateMachine) queryProcessingShareTasksBefore(q *queryProcessin
 	return out, err
 }
 
+func (s *DeliveryStateMachine) readAssignedShareTasks(q *readAssignedShareTasksQuery) ([]*sharedsubscription.ShareGroupTask, error) {
+	groupPrefix := shareTaskKeyPrefix(q.ShareGroup)
+	out := make([]*sharedsubscription.ShareGroupTask, 0, q.Limit)
+	err := s.db.View(func(txn *badger.Txn) error {
+		it := txn.NewIterator(badger.DefaultIteratorOptions)
+		defer it.Close()
+		for it.Seek(groupPrefix); it.ValidForPrefix(groupPrefix) && len(out) < q.Limit; it.Next() {
+			ts, taskIDBytes, ok := parseShareTaskKey(it.Item().Key(), groupPrefix)
+			if !ok {
+				continue
+			}
+			taskID, parseErr := uuid.FromBytes(taskIDBytes[:])
+			if parseErr != nil {
+				continue
+			}
+			var value shareTaskValue
+			if valueErr := it.Item().Value(func(raw []byte) error { return json.Unmarshal(raw, &value) }); valueErr != nil {
+				return valueErr
+			}
+			if value.Status != sharedsubscription.TaskStatusAssigned {
+				continue
+			}
+			if task, valid := shareTaskFromValue(q.ShareGroup, ts, taskID, value); valid {
+				out = append(out, task)
+			}
+		}
+		return nil
+	})
+	return out, err
+}
+
 func (s *DeliveryStateMachine) readShareGroupCursor(shareGroup string) (*sharedsubscription.ShareGroupCursor, error) {
 	key := shareCursorKey(shareGroup)
 	var out *sharedsubscription.ShareGroupCursor
@@ -190,21 +221,23 @@ func shareTaskFromValue(shareGroup string, tsUnixNano int64, taskID uuid.UUID, t
 		return nil, false
 	}
 	return &sharedsubscription.ShareGroupTask{
-		TaskID:          taskID,
-		ShareGroup:      shareGroup,
-		TopicFilter:     tv.TopicFilter,
-		MessageID:       messageID,
-		DeliveryQoS:     tv.DeliveryQoS,
-		PublishQoS:      tv.PublishQoS,
-		PublisherClient: tv.PublisherClient,
-		SubscriptionIDs: tv.SubscriptionIDs,
-		WinnerNoLocal:   tv.WinnerNoLocal,
-		WinnerRAP:       tv.WinnerRAP,
-		Status:          tv.Status,
-		ProcessedByNode: tv.ProcessedByNode,
-		ProcessedAt:     time.Unix(0, tv.ProcessedAtNano),
-		RollbackReason:  tv.RollbackReason,
-		Timestamp:       time.Unix(0, tsUnixNano),
+		TaskID:              taskID,
+		ShareGroup:          shareGroup,
+		TopicFilter:         tv.TopicFilter,
+		MessageID:           messageID,
+		DeliveryQoS:         tv.DeliveryQoS,
+		PublishQoS:          tv.PublishQoS,
+		PublisherClient:     tv.PublisherClient,
+		SubscriptionIDs:     tv.SubscriptionIDs,
+		WinnerNoLocal:       tv.WinnerNoLocal,
+		WinnerRAP:           tv.WinnerRAP,
+		Status:              tv.Status,
+		ProcessedByNode:     tv.ProcessedByNode,
+		ProcessedAt:         time.Unix(0, tv.ProcessedAtNano),
+		RollbackReason:      tv.RollbackReason,
+		Timestamp:           time.Unix(0, tsUnixNano),
+		AssignedClientID:    tv.AssignedClientID,
+		AssignedOwnerNodeID: tv.AssignedOwnerNodeID,
 	}, true
 }
 

@@ -1,54 +1,81 @@
 # SkyTree
 
-SkyTree is a distributed [MQTT 5](https://docs.oasis-open.org/mqtt/mqtt/v5.0/mqtt-v5.0.html) broker written in Go. A single process combines MQTT data-plane handling, subscription/session state centers, delivery queue and payload stores, management HTTP API, and inter-node gRPC notification.
+[简体中文](README.zh-CN.md) · [Protocol coverage](docs/changes/2026-06-23-mqtt5-compliance-matrix.md) · [Changelog](CHANGELOG.md) · [MIT](LICENSE)
 
-> **Alpha preview** — APIs and behavior may change. Not recommended for production use. This release does not include the Web Console UI.
+SkyTree is an MQTT 5 broker written in Go. Run a single node with local storage or use three brokers with Raft and ScyllaDB. Embed the broker in a Go application to supply your own authentication and topic permissions.
 
-## Features
+**Beta** — Test your clients and failure scenarios before deployment. Full MQTT 5 conformance and in-place upgrades from Alpha have not been verified.
 
-- MQTT 5 protocol (CONNECT, SUBSCRIBE, PUBLISH, QoS flows, session persistence)
-- Single-node and clustered deployment modes
-- Dragonboat-backed state centers for session, subscription, and will-delay in cluster mode
-- HTTP management API, health probes, and Prometheus metrics
-- Configurable delivery stores (Badger, Scylla, and others)
+## Try offline delivery
 
-## Requirements
+Use Go 1.27.5 or later. From the repository root, start a development broker in a fresh directory tree with ports 1883 and 9526 free.
 
-- Go 1.24+
+~~~sh
+go run ./cmd --config etc/config.yaml
+~~~
 
-## Quick Start
+In another terminal in the same checkout, run the [MQTT client example](examples/roundtrip/main.go).
 
-```bash
-go run ./cmd/main.go --config ./etc/config.example.yaml
-```
+~~~sh
+curl -fsS http://127.0.0.1:9526/health/readiness
+go run ./examples/roundtrip mqtt://localhost:1883
+~~~
+
+The subscriber requests QoS 1 and disconnects. A second client publishes while the subscriber is offline. The subscriber reconnects with Clean Start disabled and checks the session flag, topic, payload and QoS.
+
+~~~text
+PASS: SUBACK, PUBACK, session present, matching offline QoS 1 delivery
+~~~
+
+Stop the broker with Ctrl+C. Local data lives under `./data`. For a temporary broker on dynamically selected ports, run `make test-mqtt5-functional`.
+
+## How delivery works
+
+~~~mermaid
+flowchart LR
+  P[Publisher] --> B[MQTT broker]
+  B --> S[Sessions and subscriptions]
+  S --> Q[Delivery queue]
+  B --> M[Message payloads]
+  Q --> D[Delivery worker]
+  M --> D
+  D --> C[Subscriber]
+  C -->|Acknowledgment| D
+  D -->|Checkpoint| Q
+~~~
+
+| Area | Implementation |
+| --- | --- |
+| MQTT | QoS 0/1/2, retained messages, shared subscriptions, Last Will and session expiry |
+| Single node | Badger queues and payloads, local state under `broker.local_state.data_dir` |
+| Cluster | Dragonboat Raft, ScyllaDB delivery storage and gRPC notifications |
+| Operations | HTTP health probes, metrics and an optional [web console](web/console/README.md) |
+
+## Run a local cluster
+
+With Docker Compose and ports 1883, 9526 and 9042 free, start the [three-node stack](deploy/docker/README.md). Stop the standalone broker first.
+
+~~~sh
+docker compose -f deploy/docker/docker-compose.yml up -d --build
+curl -fsS http://127.0.0.1:9526/health/readiness
+go run ./examples/roundtrip mqtt://127.0.0.1:1883
+docker compose -f deploy/docker/docker-compose.yml down
+~~~
+
+Wait for readiness before running the example. The gateway fronts three brokers backed by a single ScyllaDB instance with replication factor 1. The example uses development credentials, anonymous MQTT and plaintext internal traffic. Keep it on an isolated machine.
+
+## Configure and extend
+
+Start with [the minimal config](etc/config.yaml). See [annotated fields](etc/config.example.yaml) and the [cluster profile](deploy/docker/config/skytree.cluster.yaml). Protect the management listener and configure TLS before allowing remote access.
+
+Use [pkg/skytree](pkg/skytree/app.go) with implementations of [the provider interfaces](pkg/extension). The application supplies the topic ACL policy.
+
+~~~go
+app := skytree.NewApp().WithConfigFile("etc/config.yaml").
+    WithAuthProvider(auth).WithACLProvider(acl)
+return app.Run(ctx)
+~~~
 
 ## Development
 
-```bash
-make test-configs   # validate example configs
-make test-short     # unit tests (short mode)
-make test-race-core # race detector on core packages
-```
-
-## Documentation
-
-- [Overview](docs/00-overview.md) — architecture and runtime modes
-- [Runbook](docs/06-runbook.md) — startup, health endpoints, troubleshooting
-- [Testing](docs/07-testing.md) — test matrix and beta scenarios
-
-## Runtime Modes
-
-| Mode | `cluster.enable` | `local_state.enable` | Typical stores |
-| --- | --- | --- | --- |
-| In-memory single node | false | false | Badger/Redis, single-node delivery store |
-| Durable single node | false | true | Local WAL state centers + single-node delivery store |
-| Cluster | true | N/A | Dragonboat-backed centers + Scylla or cluster-compatible stores |
-
-## License
-
-MIT — see [LICENSE](LICENSE).
-
-## Links
-
-- Repository: https://github.com/BAN1ce/skyTree
-- Release: [v0.1.0-alpha](https://github.com/BAN1ce/skyTree/releases/tag/v0.1.0-alpha)
+Run `make ci` for config checks, lint, vulnerability scanning, unit and race tests, WAL fault tests and MQTT checks. See [testing](docs/07-testing.md), [benchmark results](docs/benchmarks.md), [contributing](CONTRIBUTING.md) and [private vulnerability reporting](SECURITY.md).

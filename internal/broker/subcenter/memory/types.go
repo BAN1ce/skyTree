@@ -93,21 +93,37 @@ func (i *clientShardIndex) deleteClient(clientID string) {
 
 // MemorySubCenter 是订阅中心的内存实现，主要供状态机、WAL 和测试复用。
 type MemorySubCenter struct {
+	replayingLocal bool
+	local          bool // 仅单机 WAL 中心按有效过期时间区分临时订阅。
+	// stateMux 是 client 生命周期状态、订阅树和路由读取的统一一致性边界。
+	// Clean Start 必须在持有写锁时同时删旧订阅并切换 StateEpoch；匹配则持有读锁，
+	// 从而不可能观察到“旧订阅 + 新 epoch”或“新订阅 + 旧 epoch”的撕裂状态。
+	stateMux sync.RWMutex
+
 	// 每个分片都有独立 RWMutex；无关 topic 组的读写可以并发执行。
 	shardMux sync.RWMutex
 	shards   map[string]*subShard
 	index    *clientShardIndex
 
-	// clientOwnerTokens 保存每个 clientID 当前有效的 fencing token。
-	ownerMux          sync.RWMutex
-	clientOwnerTokens map[string]string
+	clientStates map[string]*protoClientState
+}
+
+// protoClientState 是状态机内部的 client fence，字段与快照中的 proto.ClientState 一一对应。
+// 独立内部类型避免调用方持有可变 protobuf 指针并绕过 stateMux。
+type protoClientState struct {
+	ownerToken     string
+	stateEpoch     uint64
+	lastTransition string
+	lastCreatedAt  int64
+	active         bool
+	temporary      bool
 }
 
 // NewMemorySubCenter 创建空的内存订阅中心。
 func NewMemorySubCenter() *MemorySubCenter {
 	return &MemorySubCenter{
-		shards:            make(map[string]*subShard, 128),
-		index:             newClientShardIndex(),
-		clientOwnerTokens: make(map[string]string, 1024),
+		shards:       make(map[string]*subShard, 128),
+		index:        newClientShardIndex(),
+		clientStates: make(map[string]*protoClientState, 1024),
 	}
 }

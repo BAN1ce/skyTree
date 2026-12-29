@@ -18,8 +18,9 @@ func mustLoadConfigForTest(t *testing.T) config.AppConfig {
 
 func clientConfigForTest(brokerCfg config.Broker) Config {
 	return Config{
-		BrokerConfig:         brokerCfg,
-		BrokerConfigResolved: true,
-		WriteTimeout:         200 * time.Millisecond,
+		BrokerConfig:                   brokerCfg,
+		BrokerConfigResolved:           true,
+		WriteTimeout:                   200 * time.Millisecond,
+		ConnectionEstablishmentTimeout: brokerCfg.ConnectionEstablishmentTimeout,
 	}
 }

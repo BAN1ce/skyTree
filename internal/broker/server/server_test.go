@@ -10,8 +10,16 @@ import (
 	"time"
 )
 
+func testServerConfig(addresses ...string) Config {
+	return Config{
+		Addresses:                      addresses,
+		MaxConnections:                 8,
+		ConnectionEstablishmentTimeout: time.Second,
+	}
+}
+
 func TestNewServerReturnsErrorForUnsupportedProtocol(t *testing.T) {
-	_, err := NewServer([]string{"mqtt://127.0.0.1:1883"})
+	_, err := NewServer(testServerConfig("mqtt://127.0.0.1:1883"))
 	if err == nil {
 		t.Fatal("expected error for unsupported protocol")
 	}
@@ -21,7 +29,7 @@ func TestNewServerReturnsErrorForUnsupportedProtocol(t *testing.T) {
 }
 
 func TestNewServerReturnsErrorWhenTLSListenerHasNoTLSConfig(t *testing.T) {
-	_, err := NewServer([]string{"tls://127.0.0.1:8883"})
+	_, err := NewServer(testServerConfig("tls://127.0.0.1:8883"))
 	if err == nil {
 		t.Fatal("expected error for tls listener without tls config")
 	}
@@ -32,11 +40,131 @@ func TestNewServerReturnsErrorWhenTLSListenerHasNoTLSConfig(t *testing.T) {
 
 func TestNewServerAllowsPlainTCPWhenMTLSModeOff(t *testing.T) {
 	_, err := NewServer(
-		[]string{"tcp://127.0.0.1:1883"},
+		testServerConfig("tcp://127.0.0.1:1883"),
 		WithTLSFilesAndMTLS("", "", "", 0, "off"),
 	)
 	if err != nil {
 		t.Fatalf("NewServer error: %v", err)
+	}
+}
+
+func TestServerSharesConnectionLimitAcrossAcceptedSockets(t *testing.T) {
+	cfg := testServerConfig("tcp://127.0.0.1:0")
+	cfg.MaxConnections = 1
+	s, err := NewServer(cfg)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := s.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		if err := s.Close(context.Background()); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	}()
+
+	firstPeer, err := net.Dial("tcp", s.listener[0].Name())
+	if err != nil {
+		t.Fatalf("dial first connection: %v", err)
+	}
+	defer firstPeer.Close()
+	var first net.Conn
+	select {
+	case first = <-s.Conn():
+	case <-time.After(time.Second):
+		t.Fatal("timeout waiting for first admitted connection")
+	}
+
+	secondPeer, err := net.Dial("tcp", s.listener[0].Name())
+	if err != nil {
+		t.Fatalf("dial second connection: %v", err)
+	}
+	defer secondPeer.Close()
+	if err := secondPeer.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatalf("set second read deadline: %v", err)
+	}
+	var oneByte [1]byte
+	if _, err := secondPeer.Read(oneByte[:]); err == nil {
+		t.Fatal("connection above the global limit remained open")
+	}
+
+	if err := first.Close(); err != nil {
+		t.Fatalf("close first admitted connection: %v", err)
+	}
+	thirdPeer, err := net.Dial("tcp", s.listener[0].Name())
+	if err != nil {
+		t.Fatalf("dial third connection: %v", err)
+	}
+	defer thirdPeer.Close()
+	select {
+	case third := <-s.Conn():
+		if err := third.Close(); err != nil {
+			t.Fatalf("close third admitted connection: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("capacity was not reusable after the first connection closed")
+	}
+}
+
+func TestServerCountsIncompleteWebSocketHandshakeAgainstSharedLimit(t *testing.T) {
+	cfg := testServerConfig("ws://127.0.0.1:0", "tcp://127.0.0.1:0")
+	cfg.MaxConnections = 1
+	s, err := NewServer(cfg)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := s.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		if err := s.Close(context.Background()); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	}()
+
+	websocketPeer, err := net.Dial("tcp", s.listener[0].Name())
+	if err != nil {
+		t.Fatalf("dial websocket listener: %v", err)
+	}
+	defer websocketPeer.Close()
+	if _, err := websocketPeer.Write([]byte("GET /mqtt HTTP/1.1\r\n")); err != nil {
+		t.Fatalf("write partial websocket handshake: %v", err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for s.admission.activeCount() != 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := s.admission.activeCount(); got != 1 {
+		t.Fatalf("active connections = %d, want incomplete websocket handshake to count", got)
+	}
+
+	tcpPeer, err := net.Dial("tcp", s.listener[1].Name())
+	if err != nil {
+		t.Fatalf("dial tcp listener: %v", err)
+	}
+	defer tcpPeer.Close()
+	if err := tcpPeer.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatalf("set tcp read deadline: %v", err)
+	}
+	var oneByte [1]byte
+	if _, err := tcpPeer.Read(oneByte[:]); err == nil {
+		t.Fatal("tcp connection was admitted while websocket handshake occupied the limit")
+	}
+
+	if err := websocketPeer.Close(); err != nil {
+		t.Fatalf("close websocket peer: %v", err)
+	}
+	deadline = time.Now().Add(time.Second)
+	for s.admission.activeCount() != 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := s.admission.activeCount(); got != 0 {
+		t.Fatalf("active connections after websocket close = %d, want 0", got)
 	}
 }
 
@@ -98,7 +226,7 @@ func TestCloseClosesAllListenersAndWaitsEvenWhenOneCloseFails(t *testing.T) {
 		t.Fatal("listener goroutines did not start in time")
 	}
 
-	err := s.Close()
+	err := s.Close(context.Background())
 	if err == nil {
 		t.Fatal("expected close error")
 	}

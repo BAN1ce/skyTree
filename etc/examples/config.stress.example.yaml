@@ -1,7 +1,8 @@
 # SkyTree 大规模压测示例配置。
 
-server:
-  port: 9526
+openapi:
+  enabled: true
+  addr: ":9526"
 
 broker:
   listeners:
@@ -9,6 +10,8 @@ broker:
     - "tcp://0.0.0.0:1884"
     - "tcp://0.0.0.0:1885"
     - "ws://0.0.0.0:8083"
+  connection_establishment_timeout: "30s"
+  max_connections: 50000
   keep_alive_seconds: 300
   read_batch_size: 1000
   persist_qos0: false

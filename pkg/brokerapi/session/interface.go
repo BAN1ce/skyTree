@@ -12,12 +12,6 @@ import (
 
 // Center 会话中心接口 - 管理客户端元数据和会话数据
 type Center interface {
-	// OpenSessionForConnect 为新的 CONNECT 打开会话，并返回旧会话和当前生效会话。
-	OpenSessionForConnect(ctx context.Context, request *proto_session.OpenSessionForConnectRequest) (*proto_session.OpenSessionForConnectResponse, error)
-	// TakeOverSessionOwner 接管指定客户端的会话所有者，并返回接管前后的所有者信息。
-	TakeOverSessionOwner(ctx context.Context, request *proto_session.TakeOverSessionOwnerRequest) (*proto_session.TakeOverSessionOwnerResponse, error)
-	// ReplaceSessionStateOnCleanStart 按 MQTT Clean Start 语义替换指定客户端的持久会话状态。
-	ReplaceSessionStateOnCleanStart(ctx context.Context, request *proto_session.ReplaceSessionStateOnCleanStartRequest) error
 	// SaveOfflineState 在连接断开后保存重连所需的离线会话状态。
 	SaveOfflineState(ctx context.Context, request *proto_session.SaveOfflineStateRequest) error
 	// RemoveOutgoingUnfinished 删除指定客户端已完成的出站未完成消息记录。
@@ -38,4 +32,16 @@ type Center interface {
 	GetSessionOwner(ctx context.Context, request *proto_session.ReadSessionOwnerRequest) (*proto_session.ReadSessionOwnerResponse, error)
 	// GetSessionOwners 批量读取多个客户端当前的会话所有者。
 	GetSessionOwners(ctx context.Context, request *proto_session.ReadSessionOwnersRequest) (*proto_session.ReadSessionOwnersResponse, error)
+}
+
+// StateTransitionCenter 定义逻辑 session 与跨存储 transition 的原子状态边界。
+//
+// 它与兼容性 Center 分离，使只需要读取 session 的组件无需实现 CONNECT transition；
+// 接入路径必须显式依赖该接口，不能退回分步 Open/Replace/TakeOver。
+type StateTransitionCenter interface {
+	// AcquireSessionStateForConnect 在同一次状态机提交中打开或替换 session、接管 owner 并保存 transition。
+	AcquireSessionStateForConnect(
+		ctx context.Context,
+		request *proto_session.AcquireSessionStateForConnectRequest,
+	) (*proto_session.AcquireSessionStateForConnectResponse, error)
 }

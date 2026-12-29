@@ -12,6 +12,7 @@ import (
 
 	"github.com/BAN1ce/skyTree/config"
 	shared_manager "github.com/BAN1ce/skyTree/internal/broker/sharedsubscription/manager"
+	submemory "github.com/BAN1ce/skyTree/internal/broker/subcenter/memory"
 	"github.com/BAN1ce/skyTree/internal/broker/willdelay"
 	"github.com/BAN1ce/skyTree/logger"
 	brokerstore "github.com/BAN1ce/skyTree/pkg/brokerapi/persistence"
@@ -20,11 +21,14 @@ import (
 	"github.com/BAN1ce/skyTree/pkg/brokerapi/subscription"
 	packets "github.com/BAN1ce/skyTree/pkg/mqtt5"
 	"github.com/BAN1ce/skyTree/pkg/mqtt5/wire"
+	"github.com/BAN1ce/skyTree/proto/proto_session"
 	"github.com/BAN1ce/skyTree/proto/proto_topic"
 	"github.com/BAN1ce/skyTree/proto/proto_will_delay"
 	"github.com/google/uuid"
 	"google.golang.org/protobuf/proto"
 )
+
+const rollbackObservationWindow = 700 * time.Millisecond
 
 type recordingSubCenter struct {
 	deleteCount atomic.Int64
@@ -33,6 +37,12 @@ type recordingSubCenter struct {
 }
 
 var _ subscription.Center = (*recordingSubCenter)(nil)
+
+func (s *recordingSubCenter) ApplyClientStateTransition(context.Context, *proto_topic.ApplyClientStateTransitionRequest) (*proto_topic.ApplyClientStateTransitionResponse, error) {
+	return &proto_topic.ApplyClientStateTransitionResponse{
+		Status: proto_topic.ClientStateTransitionApplyStatus_CLIENT_STATE_TRANSITION_APPLIED,
+	}, nil
+}
 
 func (s *recordingSubCenter) CreateSub(context.Context, *proto_topic.SubRequest) (*proto_topic.SubResponse, error) {
 	return &proto_topic.SubResponse{}, nil
@@ -55,6 +65,11 @@ func (s *recordingSubCenter) DeleteClient(ctx context.Context, req *proto_topic.
 	s.lastClient = req.GetClientID()
 	s.lastToken = req.GetOwnerToken()
 	return &proto_topic.DeleteClientResponse{Success: true}, nil
+}
+
+func (s *recordingSubCenter) ForceDeleteClient(context.Context, string) error {
+	s.deleteCount.Add(1)
+	return nil
 }
 
 func (s *recordingSubCenter) DeleteTopic(context.Context, *proto_topic.DeleteTopicRequest) (*proto_topic.DeleteTopicResponse, error) {
@@ -139,7 +154,7 @@ type recordingDeliveryCursorStore struct {
 	lastClient  string
 }
 
-func (s *recordingDeliveryCursorStore) ReadCursor(context.Context, string) (*brokerstore.DeliveryCursor, error) {
+func (s *recordingDeliveryCursorStore) ReadCursor(context.Context, brokerstore.DeliveryCursorReadRequest) (*brokerstore.DeliveryCursor, error) {
 	return nil, nil
 }
 
@@ -147,7 +162,7 @@ func (s *recordingDeliveryCursorStore) AdvanceCursor(context.Context, brokerstor
 	return nil
 }
 
-func (s *recordingDeliveryCursorStore) ReadTasks(context.Context, string, time.Time, uuid.UUID, int) ([]*brokerstore.DeliveryTask, error) {
+func (s *recordingDeliveryCursorStore) ReadTasks(context.Context, brokerstore.DeliveryReadRequest) ([]*brokerstore.DeliveryTask, error) {
 	return nil, nil
 }
 
@@ -171,14 +186,17 @@ func TestCloseWithSessionExpiryZeroCleansSubscriptionsAndPublishesDelayedWillImm
 	subCenter := &recordingSubCenter{}
 	willDelayCenter := &recordingWillDelayCenter{}
 	deliveryCursorStore := &recordingDeliveryCursorStore{}
+	sessionCenter := &fakeSessionCenter{}
+	var cleanupWakeups atomic.Int32
 
 	c := NewClient(
 		&bufferConn{},
 		WithSubCenter(subCenter),
-		WithSessionCenter(&fakeSessionCenter{}),
+		WithSessionCenter(sessionCenter),
 		WithWillDelayCenter(willDelayCenter),
 		WithNotifyWillMessageChan(willCh),
 		WithDeliveryCursorStore(deliveryCursorStore),
+		WithExpiredSessionCleanupNotifier(func() { cleanupWakeups.Add(1) }),
 	)
 	c.ID = "client-a"
 	c.ownerToken = "owner-token"
@@ -199,20 +217,14 @@ func TestCloseWithSessionExpiryZeroCleansSubscriptionsAndPublishesDelayedWillImm
 		t.Fatalf("close client: %v", err)
 	}
 
-	if got := subCenter.deleteCount.Load(); got != 1 {
-		t.Fatalf("expected subscriptions to be deleted once, got %d", got)
+	if got := cleanupWakeups.Load(); got != 1 {
+		t.Fatalf("expected one best-effort expiry cleanup wakeup, got %d", got)
 	}
-	if subCenter.lastClient != "client-a" {
-		t.Fatalf("expected delete client-a subscriptions, got %q", subCenter.lastClient)
+	if got := subCenter.deleteCount.Load(); got != 0 {
+		t.Fatalf("local expiry timer must not perform split subscription cleanup, got %d", got)
 	}
-	if subCenter.lastToken != "owner-token" {
-		t.Fatalf("expected delete to be fenced by owner token, got %q", subCenter.lastToken)
-	}
-	if got := deliveryCursorStore.deleteCount.Load(); got != 1 {
-		t.Fatalf("expected delivery state to be deleted once, got %d", got)
-	}
-	if deliveryCursorStore.lastClient != "client-a" {
-		t.Fatalf("expected delivery state delete for client-a, got %q", deliveryCursorStore.lastClient)
+	if got := deliveryCursorStore.deleteCount.Load(); got != 0 {
+		t.Fatalf("local expiry timer must not perform split delivery cleanup, got %d", got)
 	}
 	if got := willDelayCenter.addCount.Load(); got != 0 {
 		t.Fatalf("expected no will-delay task when session expires immediately, got %d", got)
@@ -587,7 +599,7 @@ func (s *signalingSharedStore) QueryShareGroupTaskByMessageID(context.Context, s
 	return nil, nil
 }
 
-func TestCloseNotifiesSharedSubscriptionManagerOnOffline(t *testing.T) {
+func TestCloseDoesNotReassignSharedTasksOnOffline(t *testing.T) {
 	if err := func() error { _, err := config.Load("../../../etc/config.yaml"); return err }(); err != nil {
 		t.Fatalf("config init: %v", err)
 	}
@@ -626,8 +638,148 @@ func TestCloseNotifiesSharedSubscriptionManagerOnOffline(t *testing.T) {
 
 	select {
 	case <-sharedStore.unackedCalled:
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected shared subscription manager to rollback client tasks on close")
+		t.Fatal("assigned shared tasks must not be rolled back when client closes")
+	case <-time.After(rollbackObservationWindow):
+	}
+}
+
+func TestUnownedConnectCloseDoesNotDeleteSubscriptions(t *testing.T) {
+	if err := func() error { _, err := config.Load("../../../etc/config.yaml"); return err }(); err != nil {
+		t.Fatalf("config init: %v", err)
+	}
+	logger.LoadForTest()
+
+	subCenter := &recordingSubCenter{}
+	c := NewClient(
+		&bufferConn{},
+		WithSubCenter(subCenter),
+	)
+	c.ID = "client-a"
+	c.ctx = context.Background()
+
+	if err := c.close(); err != nil {
+		t.Fatalf("close client: %v", err)
+	}
+	if got := subCenter.deleteCount.Load(); got != 0 {
+		t.Fatalf("expected no subscription delete for unowned connect, got %d", got)
+	}
+}
+
+func TestStaleOwnerCloseWithSessionExpiryZeroSkipsCleanupWhenNewOwnerOnline(t *testing.T) {
+	if err := func() error { _, err := config.Load("../../../etc/config.yaml"); return err }(); err != nil {
+		t.Fatalf("config init: %v", err)
+	}
+	logger.LoadForTest()
+
+	subCenter := &recordingSubCenter{}
+	deliveryCursorStore := &recordingDeliveryCursorStore{}
+	sessionCenter := &ownerAwareSessionCenter{
+		owner: &proto_session.SessionOwner{
+			ClientID:   "client-a",
+			OwnerToken: "owner-token-new",
+			Online:     true,
+		},
+	}
+	c := NewClient(
+		&bufferConn{},
+		WithSubCenter(subCenter),
+		WithSessionCenter(sessionCenter),
+		WithDeliveryCursorStore(deliveryCursorStore),
+	)
+	c.ID = "client-a"
+	c.ownerToken = "owner-token-old"
+	c.ctx = context.Background()
+	c.sessionExpiryInterval = 0
+	c.connAckAccepted.Store(true)
+
+	if err := c.close(); err != nil {
+		t.Fatalf("close stale owner client: %v", err)
+	}
+	if got := subCenter.deleteCount.Load(); got != 0 {
+		t.Fatalf("expected no subscription delete when a new owner is online, got %d", got)
+	}
+	if got := deliveryCursorStore.deleteCount.Load(); got != 0 {
+		t.Fatalf("expected no delivery state delete when a new owner is online, got %d", got)
+	}
+}
+
+func TestStaleOwnerCloseSkipsCleanupWhenReplacementIsLocallyConnected(t *testing.T) {
+	if err := func() error { _, err := config.Load("../../../etc/config.yaml"); return err }(); err != nil {
+		t.Fatalf("config init: %v", err)
+	}
+	logger.LoadForTest()
+
+	subCenter := &recordingSubCenter{}
+	deliveryCursorStore := &recordingDeliveryCursorStore{}
+	manager := NewManager()
+	live := NewClient(&bufferConn{}, WithSubCenter(subCenter), WithSessionCenter(&fakeSessionCenter{}), WithDeliveryCursorStore(deliveryCursorStore), WithClientManager(manager))
+	live.ID = "client-a"
+	live.ownerToken = "owner-token-new"
+	live.ctx = context.Background()
+	manager.AddClient(live.ID, live)
+
+	stale := NewClient(&bufferConn{}, WithSubCenter(subCenter), WithSessionCenter(&fakeSessionCenter{}), WithDeliveryCursorStore(deliveryCursorStore), WithClientManager(manager))
+	stale.ID = "client-a"
+	stale.ownerToken = "owner-token-old"
+	stale.ctx = context.Background()
+	stale.sessionExpiryInterval = 0
+	stale.connAckAccepted.Store(true)
+
+	if err := stale.close(); err != nil {
+		t.Fatalf("close stale owner client: %v", err)
+	}
+	if got := subCenter.deleteCount.Load(); got != 0 {
+		t.Fatalf("expected no subscription delete when replacement is locally connected, got %d", got)
+	}
+	if got := deliveryCursorStore.deleteCount.Load(); got != 0 {
+		t.Fatalf("expected no delivery state delete when replacement is locally connected, got %d", got)
+	}
+}
+
+func TestAuthFailCloseDoesNotDeleteActiveClientSubscriptions(t *testing.T) {
+	if err := func() error { _, err := config.Load("../../../etc/config.yaml"); return err }(); err != nil {
+		t.Fatalf("config init: %v", err)
+	}
+	logger.LoadForTest()
+
+	center := submemory.NewMemorySubCenter()
+	ctx := context.Background()
+	const clientID = "client-a"
+
+	_, err := center.ApplyClientStateTransition(ctx, &proto_topic.ApplyClientStateTransitionRequest{
+		Transition: &proto_session.ClientStateTransition{
+			TransitionID:      "activate-client-a",
+			ClientID:          clientID,
+			ToEpoch:           1,
+			OwnerToken:        "owner-token",
+			Kind:              proto_session.ClientStateTransitionKind_CLIENT_STATE_TRANSITION_ACTIVATE,
+			CreatedAtUnixNano: time.Now().UnixNano(),
+		},
+	})
+	if err != nil {
+		t.Fatalf("ApplyClientStateTransition: %v", err)
+	}
+	_, err = center.CreateSub(ctx, &proto_topic.SubRequest{
+		ClientID: clientID, OwnerToken: "owner-token", StateEpoch: 1,
+		Topics: []*proto_topic.SubOption{{Topic: "/ta/p/d/down/cmd", QoS: 1}},
+	})
+	if err != nil {
+		t.Fatalf("CreateSub: %v", err)
+	}
+
+	failConn := NewClient(&bufferConn{}, WithSubCenter(center))
+	failConn.ID = clientID
+	failConn.ctx = context.Background()
+	if err := failConn.close(); err != nil {
+		t.Fatalf("close auth-fail client: %v", err)
+	}
+
+	match, err := center.GetAllMatchClientV2(ctx, &proto_topic.GetAllMatchClientV2Request{Topic: "/ta/p/d/down/cmd"})
+	if err != nil {
+		t.Fatalf("GetAllMatchClientV2: %v", err)
+	}
+	if len(match.GetMatches()) == 0 {
+		t.Fatal("expected active subscription to survive unowned auth-fail close")
 	}
 }
 

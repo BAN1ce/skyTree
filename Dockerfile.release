@@ -1,0 +1,23 @@
+# Release runtime image. GoReleaser supplies the prebuilt, statically linked
+# `skytree` binary in the build context; `etc/config.yaml` is provided via
+# the `extra_files` directive in .goreleaser.yaml.
+FROM gcr.io/distroless/static:nonroot
+
+WORKDIR /home/nonroot
+ENV OPENAPI_ADDR=:9526
+ENV BROKER_LISTENERS=tcp://0.0.0.0:1883
+
+COPY skytree /app/skytree
+COPY etc/config.yaml /app/config.yaml
+
+# 1883: MQTT TCP
+# 8080: MQTT WebSocket
+# 8081: MQTT WebSocket Secure
+# 9526: HTTP API / health probes
+# 63001: Cluster Raft
+# 8091: gRPC
+EXPOSE 1883 8080 8081 9526 63001 8091
+
+USER nonroot:nonroot
+
+ENTRYPOINT ["/app/skytree", "-config", "/app/config.yaml"]

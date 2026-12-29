@@ -62,3 +62,5 @@ mocks/
 .DS_Store
 Thumbs.db
 *.orig
+
+.venv/

@@ -26,19 +26,28 @@ func (s closeFuncStore) Close() error {
 type noopQueueStore struct{}
 
 func (noopQueueStore) EnsureDeliverySchema(context.Context) error { return nil }
-func (noopQueueStore) AppendDeliveryTask(context.Context, brokerstore.DeliveryTask) (bool, error) {
-	return true, nil
+func (noopQueueStore) AppendDeliveryTask(
+	context.Context,
+	brokerstore.DeliveryTask,
+) (brokerstore.DeliveryAppendStatus, error) {
+	return brokerstore.DeliveryAppendInserted, nil
 }
-func (noopQueueStore) DeliveryTaskExists(context.Context, string, uuid.UUID) (bool, error) {
-	return false, nil
-}
-func (noopQueueStore) ReadDeliveryTasks(context.Context, string, time.Time, uuid.UUID, int) ([]*brokerstore.DeliveryTask, error) {
+func (noopQueueStore) ReadDeliveryTasks(
+	context.Context,
+	brokerstore.DeliveryReadRequest,
+) ([]*brokerstore.DeliveryTask, error) {
 	return nil, nil
 }
-func (noopQueueStore) AdvanceDeliveryCursor(context.Context, brokerstore.DeliveryCursor) (bool, error) {
+func (noopQueueStore) AdvanceDeliveryCursor(
+	context.Context,
+	brokerstore.DeliveryCursor,
+) (bool, error) {
 	return true, nil
 }
-func (noopQueueStore) ReadDeliveryCursor(context.Context, string) (*brokerstore.DeliveryCursor, error) {
+func (noopQueueStore) ReadDeliveryCursor(
+	context.Context,
+	brokerstore.DeliveryCursorReadRequest,
+) (*brokerstore.DeliveryCursor, error) {
 	return nil, nil
 }
 func (noopQueueStore) ResetClientDeliveryState(context.Context, string) error {
@@ -59,9 +68,12 @@ type countingQueueStore struct {
 	appendCalls atomic.Int64
 }
 
-func (s *countingQueueStore) AppendDeliveryTask(context.Context, brokerstore.DeliveryTask) (bool, error) {
+func (s *countingQueueStore) AppendDeliveryTask(
+	context.Context,
+	brokerstore.DeliveryTask,
+) (brokerstore.DeliveryAppendStatus, error) {
 	s.appendCalls.Add(1)
-	return true, nil
+	return brokerstore.DeliveryAppendInserted, nil
 }
 
 type countingPayloadStore struct {

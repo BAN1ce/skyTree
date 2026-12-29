@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"github.com/BAN1ce/skyTree/api"
+	"github.com/BAN1ce/skyTree/config"
 	"github.com/BAN1ce/skyTree/internal/app/statecenter"
 	"github.com/BAN1ce/skyTree/internal/app/storeruntime"
-	"github.com/BAN1ce/skyTree/config"
 	brokerclient "github.com/BAN1ce/skyTree/internal/broker/client"
 	"github.com/BAN1ce/skyTree/internal/broker/delivery"
 	"github.com/BAN1ce/skyTree/internal/broker/retain"
@@ -59,7 +59,7 @@ type Provider struct {
 	control         ControlClient
 }
 
-func NewProvider(deps Dependencies) api.ConsoleProvider {
+func NewProvider(deps Dependencies) *Provider {
 	p := &Provider{
 		cfg:             deps.Config,
 		clientManager:   deps.ClientManager,
@@ -101,7 +101,7 @@ func (p *Provider) GetSummary(ctx context.Context) (*api.ConsoleSummary, error) 
 
 	return &api.ConsoleSummary{
 		Timestamp:       time.Now(),
-		ServerPort:      p.cfg.Server.Port,
+		OpenAPIAddr:     p.cfg.OpenAPI.Addr,
 		ClusterEnabled:  p.cfg.Cluster.Enable,
 		OnlineClients:   len(p.onlineClients()),
 		StorageDriver:   p.cfg.Storage.Default,
@@ -177,6 +177,17 @@ func (p *Provider) GetClient(ctx context.Context, clientID string) (*api.Console
 		Subscriptions: subscriptions,
 		Delivery:      delivery,
 	}, true, nil
+}
+
+func (p *Provider) GetClientSubscriptions(ctx context.Context, clientID string) (*api.RuntimeSubscriptionList, error) {
+	subscriptions, err := p.readClientSubscriptions(ctx, clientID)
+	if err != nil {
+		return nil, err
+	}
+	return &api.RuntimeSubscriptionList{
+		Total: len(subscriptions),
+		Items: subscriptions,
+	}, nil
 }
 
 func (p *Provider) GetSubscriptionTree(
@@ -445,7 +456,7 @@ func (p *Provider) readDelivery(ctx context.Context, clientID string) (*api.Cons
 	if p.deliveryCursor == nil {
 		return nil, nil
 	}
-	cursor, err := p.deliveryCursor.ReadCursor(ctx, clientID)
+	cursor, err := p.deliveryCursor.ReadCursor(ctx, store.DeliveryCursorReadRequest{ClientID: clientID})
 	if err != nil && !store.IsNotFound(err) {
 		return nil, err
 	}
@@ -454,10 +465,12 @@ func (p *Provider) readDelivery(ctx context.Context, clientID string) (*api.Cons
 	}
 	tasks, err := p.deliveryCursor.ReadTasks(
 		ctx,
-		clientID,
-		cursor.LastTS,
-		cursor.LastTaskID,
-		defaultDeliveryTaskLimit,
+		store.DeliveryReadRequest{
+			ClientID:    clientID,
+			AfterTS:     cursor.LastTS,
+			AfterTaskID: cursor.LastTaskID,
+			Limit:       defaultDeliveryTaskLimit,
+		},
 	)
 	if err != nil && !store.IsNotFound(err) {
 		return nil, err

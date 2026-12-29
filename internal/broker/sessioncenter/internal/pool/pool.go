@@ -4,72 +4,79 @@ import (
 	"sync"
 
 	"github.com/BAN1ce/skyTree/proto/proto_session"
+	"google.golang.org/protobuf/proto"
 )
 
+type resettableProtoMessage interface {
+	proto.Message
+	Reset()
+}
+
+type ProtoPool[T resettableProtoMessage] struct {
+	pool sync.Pool
+}
+
+func NewProtoPool[T resettableProtoMessage](new func() T) *ProtoPool[T] {
+	return &ProtoPool[T]{
+		pool: sync.Pool{
+			New: func() interface{} {
+				return new()
+			},
+		},
+	}
+}
+
+func (p *ProtoPool[T]) Get() T {
+	return p.pool.Get().(T)
+}
+
+func (p *ProtoPool[T]) Put(req T) {
+	req.Reset()
+	p.pool.Put(req)
+}
+
 var (
-	RawRequest = &sync.Pool{
-		New: func() interface{} {
-			return &proto_session.SessionRequest{}
-		},
-	}
+	RawRequest = NewProtoPool(func() *proto_session.SessionRequest {
+		return &proto_session.SessionRequest{}
+	})
 
-	AddSessionRequest = &sync.Pool{
-		New: func() interface{} {
-			return &proto_session.OpenSessionForConnectRequest{}
-		},
-	}
+	AddSessionRequest = NewProtoPool(func() *proto_session.OpenSessionForConnectRequest {
+		return &proto_session.OpenSessionForConnectRequest{}
+	})
 
-	TakeOverSessionOwnerRequest = &sync.Pool{
-		New: func() interface{} {
-			return &proto_session.TakeOverSessionOwnerRequest{}
-		},
-	}
+	TakeOverSessionOwnerRequest = NewProtoPool(func() *proto_session.TakeOverSessionOwnerRequest {
+		return &proto_session.TakeOverSessionOwnerRequest{}
+	})
 
-	ReplaceSessionStateOnCleanStartRequest = &sync.Pool{
-		New: func() interface{} {
-			return &proto_session.ReplaceSessionStateOnCleanStartRequest{}
-		},
-	}
+	ReplaceSessionStateOnCleanStartRequest = NewProtoPool(func() *proto_session.ReplaceSessionStateOnCleanStartRequest {
+		return &proto_session.ReplaceSessionStateOnCleanStartRequest{}
+	})
 
-	DeleteSessionRequest = &sync.Pool{
-		New: func() interface{} {
-			return &proto_session.DeleteSessionRequest{}
-		},
-	}
+	DeleteSessionRequest = NewProtoPool(func() *proto_session.DeleteSessionRequest {
+		return &proto_session.DeleteSessionRequest{}
+	})
 
-	UpdateSessionRequest = &sync.Pool{
-		New: func() interface{} {
-			return &proto_session.SaveOfflineStateRequest{}
-		},
-	}
+	UpdateSessionRequest = NewProtoPool(func() *proto_session.SaveOfflineStateRequest {
+		return &proto_session.SaveOfflineStateRequest{}
+	})
 
-	RemoveOutgoingUnfinishedRequest = &sync.Pool{
-		New: func() interface{} {
-			return &proto_session.RemoveOutgoingUnfinishedRequest{}
-		},
-	}
+	RemoveOutgoingUnfinishedRequest = NewProtoPool(func() *proto_session.RemoveOutgoingUnfinishedRequest {
+		return &proto_session.RemoveOutgoingUnfinishedRequest{}
+	})
 
-	UpsertIncomingUnfinishedRequest = &sync.Pool{
-		New: func() interface{} {
-			return &proto_session.UpsertIncomingUnfinishedRequest{}
-		},
-	}
+	UpsertIncomingUnfinishedRequest = NewProtoPool(func() *proto_session.UpsertIncomingUnfinishedRequest {
+		return &proto_session.UpsertIncomingUnfinishedRequest{}
+	})
 
-	RemoveIncomingUnfinishedRequest = &sync.Pool{
-		New: func() interface{} {
-			return &proto_session.RemoveIncomingUnfinishedRequest{}
-		},
-	}
+	RemoveIncomingUnfinishedRequest = NewProtoPool(func() *proto_session.RemoveIncomingUnfinishedRequest {
+		return &proto_session.RemoveIncomingUnfinishedRequest{}
+	})
 
-	ReadSessionRequest = &sync.Pool{
-		New: func() interface{} {
-			return &proto_session.ReadSessionRequest{}
-		},
-	}
+	ReadSessionRequest = NewProtoPool(func() *proto_session.ReadSessionRequest {
+		return &proto_session.ReadSessionRequest{}
+	})
 
-	ReadSessionOwnerRequest = &sync.Pool{
-		New: func() interface{} {
-			return &proto_session.ReadSessionOwnerRequest{}
-		},
-	}
+	ReadSessionOwnerRequest = NewProtoPool(func() *proto_session.ReadSessionOwnerRequest {
+		return &proto_session.ReadSessionOwnerRequest{}
+	})
 )

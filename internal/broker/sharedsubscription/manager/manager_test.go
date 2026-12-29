@@ -20,7 +20,7 @@ type fakeCursorStore struct {
 	cursor *store.DeliveryCursor
 }
 
-func (f *fakeCursorStore) ReadCursor(context.Context, string) (*store.DeliveryCursor, error) {
+func (f *fakeCursorStore) ReadCursor(context.Context, store.DeliveryCursorReadRequest) (*store.DeliveryCursor, error) {
 	return f.cursor, nil
 }
 
@@ -28,7 +28,7 @@ func (f *fakeCursorStore) AdvanceCursor(context.Context, store.DeliveryCursor) e
 	panic("not used")
 }
 
-func (f *fakeCursorStore) ReadTasks(context.Context, string, time.Time, uuid.UUID, int) ([]*store.DeliveryTask, error) {
+func (f *fakeCursorStore) ReadTasks(context.Context, store.DeliveryReadRequest) ([]*store.DeliveryTask, error) {
 	panic("not used")
 }
 

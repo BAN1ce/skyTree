@@ -24,11 +24,11 @@ func TestCoreGetSessionOwnersEmptyRequest(t *testing.T) {
 func TestCoreGetSessionOwnersDedupAndMixedExistence(t *testing.T) {
 	core := NewCore()
 	ctx := context.Background()
-	_, err := core.TakeOverSessionOwner(ctx, &proto_session.TakeOverSessionOwnerRequest{Owner: &proto_session.SessionOwner{ClientID: "c1", NodeID: 1, Online: true}})
+	_, err := core.takeOverSessionOwnerForTest(ctx, &proto_session.TakeOverSessionOwnerRequest{Owner: &proto_session.SessionOwner{ClientID: "c1", NodeID: 1, Online: true}})
 	if err != nil {
 		t.Fatalf("take over c1: %v", err)
 	}
-	_, err = core.TakeOverSessionOwner(ctx, &proto_session.TakeOverSessionOwnerRequest{Owner: &proto_session.SessionOwner{ClientID: "c2", NodeID: 2, Online: false}})
+	_, err = core.takeOverSessionOwnerForTest(ctx, &proto_session.TakeOverSessionOwnerRequest{Owner: &proto_session.SessionOwner{ClientID: "c2", NodeID: 2, Online: false}})
 	if err != nil {
 		t.Fatalf("take over c2: %v", err)
 	}
@@ -55,7 +55,7 @@ func TestCoreGetSessionOwnersDedupAndMixedExistence(t *testing.T) {
 func TestCoreGetSessionOwnersReturnsClonedOwner(t *testing.T) {
 	core := NewCore()
 	ctx := context.Background()
-	_, err := core.TakeOverSessionOwner(ctx, &proto_session.TakeOverSessionOwnerRequest{Owner: &proto_session.SessionOwner{ClientID: "c1", NodeID: 7, Online: true}})
+	_, err := core.takeOverSessionOwnerForTest(ctx, &proto_session.TakeOverSessionOwnerRequest{Owner: &proto_session.SessionOwner{ClientID: "c1", NodeID: 7, Online: true}})
 	if err != nil {
 		t.Fatalf("take over c1: %v", err)
 	}

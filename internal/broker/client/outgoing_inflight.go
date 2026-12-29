@@ -19,10 +19,12 @@ const (
 )
 
 type outgoingInflightEntry struct {
-	PacketID uint16
-	QoS      byte
+	restoredAt time.Time // 本次连接首次重发时间，保留 FirstPubTime 用于延迟统计。
+	PacketID   uint16
+	QoS        byte
 
 	// Delivery task cursor to advance when this message is ACKed.
+	Seq        int64
 	TaskTS     time.Time
 	TaskID     uuid.UUID
 	Generation int64
@@ -120,10 +122,13 @@ func (s *outgoingInflightStore) MarkFlowTokenHeld(packetID uint16) (*outgoingInf
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.m[packetID]
-	if !ok || e == nil || e.FlowTokenHeld {
+	if !ok || e == nil || e.Acked || e.FlowTokenHeld {
 		return nil, false
 	}
 	e.FlowTokenHeld = true
+	if e.PersistedInSession && e.restoredAt.IsZero() {
+		e.restoredAt = time.Now()
+	}
 	cp := *e
 	return &cp, true
 }
@@ -249,6 +254,10 @@ func (s *outgoingInflightStore) First() (*outgoingInflightEntry, bool) {
 }
 
 func (s *outgoingInflightStore) FirstUnacked() (*outgoingInflightEntry, bool) {
+	return s.firstUnacked(false)
+}
+
+func (s *outgoingInflightStore) firstUnacked(deferredOnly bool) (*outgoingInflightEntry, bool) {
 	if s == nil {
 		return nil, false
 	}
@@ -256,7 +265,7 @@ func (s *outgoingInflightStore) FirstUnacked() (*outgoingInflightEntry, bool) {
 	defer s.mu.RUnlock()
 	var first *outgoingInflightEntry
 	for _, e := range s.m {
-		if e == nil || e.Acked {
+		if e == nil || e.Acked || (deferredOnly && e.FlowTokenHeld) {
 			continue
 		}
 		if first == nil || outgoingInflightLess(e, first) {
@@ -298,6 +307,9 @@ func outgoingInflightLess(a, b *outgoingInflightEntry) bool {
 	}
 	if b == nil {
 		return false
+	}
+	if a.Seq != b.Seq {
+		return a.Seq < b.Seq
 	}
 	if !a.TaskTS.Equal(b.TaskTS) {
 		return a.TaskTS.Before(b.TaskTS)

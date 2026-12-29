@@ -6,11 +6,11 @@ import (
 	"time"
 )
 
-const (
-	Version = "v0.1.0-alpha"
-)
-
 var (
+	// Version is the release version. It defaults to a development value and is
+	// overridden at build time via -ldflags (e.g. by GoReleaser from the git tag).
+	Version = "v0.1.0-dev"
+
 	GitCommit   string
 	ReleaseDate string
 	GoVersion   string

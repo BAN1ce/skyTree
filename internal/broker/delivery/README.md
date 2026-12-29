@@ -14,12 +14,12 @@ delivery 的设计目标是把“谁该收消息”和“怎么可靠投递消�
 ### 功能边界
 - `delivery` 负责投递任务的构建、存储抽象、通知桥接与游标读写。
 - 具体的发布编排入口在 `internal/broker/core/broker_delivery*.go`。
-- 具体 socket 写入、ACK 驱动、重传逻辑在 `internal/broker/core/client/delivery_runner.go`。
+- 具体 socket 写入、ACK 驱动、重传逻辑在 `internal/broker/client/delivery_runner.go`。
 
 ## 目录与核心代码
 
 - `types.go`：定义 `ClientPlan`、`ShareGroupTask`、`RouteResult` 以及 `Router/TaskStore/CursorStore` 接口。
-- `router_subcenter.go`：从 `sub_center` 匹配结果构建普通投递计划与共享组任务。
+- `router_subcenter.go`：从 `subcenter` 匹配结果构建普通投递计划与共享组任务。
 - `store_client_delivery.go`：落库 message payload、追加 client delivery task。
 - `cursor_client_delivery.go`：读取任务、加载 payload、推进 delivery cursor。
 - `delivery_wrapper.go`：封装底层 `ClientDeliveryStore`，统一超时和序列化行为。
@@ -35,9 +35,25 @@ delivery 的设计目标是把“谁该收消息”和“怎么可靠投递消�
 - `RouteResult`：同时返回普通客户端计划 `Plans` 和共享组计划 `ShareGroupTasks`。
 
 ### 存储模型（逻辑角色）
-- `message_payload`：消息体只存一次，通过 `messageID` 被多个投递任务引用。
+- `message_payload`：外置消息体通过 `messageID` 被多个投递任务引用。
 - `delivery_task`：客户端投递任务队列（含 QoS、订阅选项、共享任务标识等）。
-- `delivery_cursor`：每个客户端的消费位点（`lastTS + lastTaskID`），保障顺序推进。
+- `delivery_cursor` 保存会话版本及已连续完成的最大序号，扫描位置不能替代已确认位置。
+
+### Scylla 投递元数据 v4
+
+同一客户端的队尾、任务和去重记录仍以单分区条件批次提交。投递协程串行提交连续完成的前缀，数据库访问期间可继续接收 ACK。提交失败保留内存中的完成记录并重试。
+
+在 `delivery_queue` 中使用独立的 `kind='progress'` 行，按客户端、会话版本及序号使用 QUORUM 普通写。恢复取当前版本的最大进度，旧版队列头的已确认位置作为下界。确认落盘前进程崩溃时，QoS 1 可能重投。清理器每 30 秒合并一次提示，按版本删除已确认任务和更低的进度，保留最新进度及原去重标记。每轮最多缓存 65,536 个不同客户端版本。重启或提示队列满时可能延后回收，后续更高进度会覆盖旧范围。
+
+v3 进程无法识别新进度，禁止混跑或直接降级。新环境使用空 keyspace 自动初始化。已有 v3 数据升级前需停掉全部旧写者并备份，先在副本验证，再离线将 `delivery_schema_version` 中 `delivery_metadata` 的版本从 3 改为 4，保留原队列头、任务和去重记录。应用不会自动改写旧库版本。切换后回滚需要恢复备份并处理切换后的新增消息。
+
+### 集群单目标 QoS 1 小消息
+
+所有节点升级后，按需开启 `storage.cassandra.inline_qos1`，默认关闭。只对新分配消息 ID、单个普通 QoS 1 目标且序列化后不超过 1,024 字节的 QoS 1 消息生效。多目标、共享订阅、已有 ID 重试和大包仍引用独立正文。无需改表。
+
+发布方将序列化的消息放入可恢复计划，计划持久化之后才允许上行确认。跨节点追加使用 `AppendQueueRequest.Inline`，消息 ID 与正文一同传输。旧写节点读不到外层 ID 会拒绝追加。入队 CAS 仍原子提交队尾、去重标记与任务。完成后删除计划，任务中的正文保留到任务清理。计划与任务在交接期间各持有一份正文，不应把减少请求次数等同于减少相同百分比的存储字节。
+
+正常读取和重连重发都先检查内联正文及其消息 ID，旧任务继续按引用加载。保留期限制读取，物理删除随任务清理进行。若必须依靠独立正文表 TTL 定时物理删除，请保持关闭。关闭开关只影响新发布，现存内联计划和任务需由支持该格式的节点处理，排空前禁止降级。
 
 ### 设计收益
 - 消息体去重存储，降低重复写放大。
@@ -93,7 +109,7 @@ flowchart LR
 - 对发布者本人应用 `NoLocal` 过滤，避免本地回环投递。
 
 ### 2) 任务化阶段（Store）
-- 普通/共享都存在路由时，先调用 `SavePublishMessage` 存一次 payload。
+- 使用外置正文时，先调用 `SavePublishMessage` 存一次 payload。
 - 普通路径：
   - 为每个 `ClientPlan` 追加 `delivery_task`（支持去重判断 inserted）。
 - 共享路径：
@@ -109,12 +125,12 @@ flowchart LR
 ### 4) 消费阶段（Runner）
 - 客户端连接后注册监听并启动 `runClientDeliveryRunner()`。
 - runner 在 wake 或定时 fallback 下读取 `delivery_task` 批次。
-- 每条任务处理：`LoadMessagePayload -> decode -> 应用订阅选项 -> Write(socket)`。
+- 每条任务处理：`内联正文或 LoadMessagePayload -> decode -> 应用订阅选项 -> Write(socket)`。
 - QoS0 写成功后立即推进持久游标；QoS1/2 写成功先推进内存位点，持久游标在 ACK/PUBCOMP 阶段推进。
 
 ## 时序图
 
-### 时序图 A：普通订阅持久化投递
+### 时序图 A：普通订阅持久化投递（外置正文）
 
 ```mermaid
 sequenceDiagram

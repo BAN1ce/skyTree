@@ -1,8 +1,12 @@
 # SkyTree beta 推荐配置模板。
 # 目标：作为“代码层 beta 上线准备”的安全基线示例，而不是直接可用的生产最终值。
 
-server:
-  port: 9526
+openapi:
+  enabled: true
+  addr: ":9526"
+  observability:
+    metrics_enabled: true
+    pprof_enabled: false
   tls:
     enabled: true
     cert_file: "/etc/skytree/tls/api/tls.crt"
@@ -17,22 +21,17 @@ console:
   password: ""
   control:
     enabled: false
-    provider: "k8s"
+    provider: "gardener"
+    base_url: ""
     timeout: "3s"
-    k8s:
-      namespace: "skytree-beta"
-      label_selector: "app=skytree"
-      service_name: "skytree-headless"
-      raft_port: 8080
-      grpc_port: 8091
-      request_timeout: "3s"
-      join_timeout: "10s"
 
 broker:
   listeners:
     - "tcp://0.0.0.0:1883"
     - "tls://0.0.0.0:8883"
     - "wss://0.0.0.0:8081"
+  connection_establishment_timeout: "30s"
+  max_connections: 50000
   tls:
     enabled: true
     cert_file: "/etc/skytree/tls/broker/tls.crt"
@@ -75,7 +74,7 @@ storage:
   badger:
     path: "/var/lib/skytree/badger"
   cassandra:
-    hosts: ["scylla.default.svc.cluster.local"]
+    hosts: ["scylla"]
     port: 9042
     keyspace: "skytree"
     username: ""
@@ -101,9 +100,9 @@ cluster:
   local_node_id: 1
   write_timeout: "5s"
   member:
-    1: "skytree-0.skytree-headless.skytree-beta.svc.cluster.local:8080"
-    2: "skytree-1.skytree-headless.skytree-beta.svc.cluster.local:8080"
-    3: "skytree-2.skytree-headless.skytree-beta.svc.cluster.local:8080"
+    1: "skytree-node1:63001"
+    2: "skytree-node2:63001"
+    3: "skytree-node3:63001"
   grpc:
     addr: "0.0.0.0:8091"
     endpoint: "${NODE_NAME}:8091"
@@ -137,12 +136,9 @@ plugins:
     enabled: true
   auth:
     enabled: true
+    users_file: "/etc/skytree/auth/users.yaml"
+    packet:
+      enabled: false
   acl:
-    enabled: true
-    file: "/etc/skytree/acl/rules.yaml"
-    keystore_key: "acl:rules"
-    default_deny: true
-    reload_interval: "0s"
-    admin_username: ""
-    admin_password: ""
+    enabled: false
   custom: []

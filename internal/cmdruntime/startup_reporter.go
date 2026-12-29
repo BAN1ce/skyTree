@@ -126,7 +126,8 @@ func (r *StartupReporter) PrintConfigSummary(cfg config.AppConfig) {
 
 func (r *StartupReporter) printServerConfig(cfg config.AppConfig) {
 	r.line("   Server:\n")
-	r.line("      - HTTP API port: %d\n", cfg.Server.Port)
+	r.line("      - OpenAPI enabled: %t\n", cfg.OpenAPI.Enabled)
+	r.line("      - OpenAPI address: %s\n", cfg.OpenAPI.Addr)
 }
 
 func (r *StartupReporter) printLoggingConfig(cfg config.AppConfig) {
@@ -143,6 +144,8 @@ func (r *StartupReporter) printStorageConfig(cfg config.AppConfig) {
 func (r *StartupReporter) printBrokerConfig(cfg config.AppConfig) {
 	r.line("   Broker:\n")
 	r.line("      - Listen addresses: %v\n", cfg.Broker.Listen)
+	r.line("      - Connection establishment timeout: %v\n", cfg.Broker.ConnectionEstablishmentTimeout)
+	r.line("      - Maximum connections: %d\n", cfg.Broker.MaxConnections)
 	r.line("      - Session expiry max: %d seconds (0=unlimited)\n", cfg.Broker.Limits.SessionExpiryMaxSeconds)
 	r.line("      - No subscription response: %d\n", cfg.Broker.NoSubTopicResponse)
 	r.line("      - Keepalive: %d seconds\n", cfg.Broker.KeepAlive)

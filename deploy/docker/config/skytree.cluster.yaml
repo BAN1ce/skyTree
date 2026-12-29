@@ -1,0 +1,102 @@
+# Shared SkyTree config for the Docker Compose 3-node cluster.
+# Per-node identity (node id, raft/grpc advertise address) is injected via
+# environment variables in docker-compose.yml, overriding the values below.
+console:
+  enabled: true
+  username: admin
+  password: secret
+  control:
+    # Docker Compose keeps cluster control actions disabled. The rest of the
+    # console and all read APIs work normally.
+    enabled: false
+
+broker:
+  listeners:
+    - tcp://0.0.0.0:1883
+  message_retry:
+    scheduler_interval: 1s
+  keep_alive_seconds: 60
+  keep_alive_scan_interval: 10s
+  connack:
+    server_keep_alive: 60
+  no_sub_topic_behavior: 0
+  client_rate:
+    enabled: true
+    messages_per_second: 10
+    window_size: 10
+
+logging:
+  level: info
+  file: "/app/data/logs/skytree.log"
+  max_size: 100
+  max_age: 30
+  max_backups: 10
+  compress: true
+
+delivery:
+  wake_max_wait: 3m
+  wake_read_retry_max_attempts: 6
+  wake_read_retry_backoff_initial: 50ms
+  wake_read_retry_backoff_max: 1s
+  inflight_wait_tick: 1s
+
+storage:
+  driver: badger
+  message_expire_days: 1
+  delivery_queue:
+    driver: "scylla"
+  payload:
+    driver: "scylla"
+  cassandra:
+    hosts: ["172.28.0.10"]
+    port: 9042
+    keyspace: "skytree"
+    # Single-node Scylla in this compose stack uses replication_factor=1,
+    # so LOCAL_ONE keeps reads/writes available.
+    consistency: "LOCAL_ONE"
+    timeout: 10s
+    connect_timeout: 10s
+    num_conns: 8
+    auto_create_table: true
+  badger:
+    path: "/app/data/badger"
+
+openapi:
+  addr: ":9526"
+  observability:
+    metrics_enabled: true
+    pprof_enabled: false
+
+cluster:
+  enable: true
+  join: false
+  data_dir: "/app/data/raft"
+  # Overridden per node via CLUSTER_LOCAL_NODE_ADDRESS / CLUSTER_LOCAL_NODE_ID.
+  local_node_address: "172.28.0.11:63001"
+  local_node_id: 1
+  write_timeout: 5s
+  # Use compose static IPs, not DNS names. A host proxy in Fake-IP mode can
+  # rewrite stopped peer hostnames to 198.18.0.0/15 and break Raft apply.
+  member:
+    1: "172.28.0.11:63001"
+    2: "172.28.0.12:63001"
+    3: "172.28.0.13:63001"
+  grpc:
+    addr: "0.0.0.0:8091"
+    # Overridden per node via CLUSTER_GRPC_ENDPOINT.
+    endpoint: "172.28.0.11:8091"
+    allow_insecure: true
+  health_check:
+    enabled: true
+    interval: 30s
+    timeout: 5s
+    max_retries: 3
+
+plugins:
+  metric:
+    enabled: true
+  auth:
+    enabled: false
+  acl:
+    enabled: false
+  custom: []

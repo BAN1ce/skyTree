@@ -1,0 +1,41 @@
+name: beta-check
+
+on:
+  schedule:
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+  pull_request:
+    types:
+      - labeled
+
+jobs:
+  beta-check:
+    if: github.event_name != 'pull_request' || github.event.label.name == 'run-beta-check'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout SkyTree
+        uses: actions/checkout@v4
+        with:
+          path: skyTree
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: skyTree/go.mod
+
+      - name: Install govulncheck
+        working-directory: skyTree
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+
+      - name: Run beta gate
+        working-directory: skyTree
+        run: make beta-check
+
+      - name: Upload beta diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: beta-check-diagnostics
+          path: |
+            skyTree/logs/**
+          if-no-files-found: ignore

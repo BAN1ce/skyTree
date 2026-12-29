@@ -143,7 +143,7 @@ func NewHealthChecker(
 		emitter:          eventEmitter,
 	}
 
-	for _, descriptor := range raft.SystemClusterDescriptors() {
+	for _, descriptor := range cluster.Descriptors() {
 		if !shouldHealthCheckCluster(descriptor.ClusterID, config.HostedClusterIDs) {
 			continue
 		}
@@ -186,6 +186,42 @@ func (hc *HealthChecker) Stop() {
 	if hc.cancel != nil {
 		hc.cancel()
 	}
+}
+
+// IsReady reports whether every hosted Raft group currently has a known leader.
+// Unlike IsAllHealthy, this is a live check and is not delayed by the periodic health cache.
+func (hc *HealthChecker) IsReady() bool {
+	if hc == nil || hc.cluster == nil {
+		return false
+	}
+	ids := hc.systemClusterIDs
+	if len(ids) == 0 {
+		return false
+	}
+	for _, clusterID := range ids {
+		_, ok, err := hc.cluster.GetLeader(clusterID)
+		if err != nil || !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// IsAllHealthy reports whether every hosted cluster is healthy.
+func (hc *HealthChecker) IsAllHealthy() bool {
+	if hc == nil {
+		return false
+	}
+	statuses := hc.GetAllHealthStatus()
+	if len(statuses) == 0 {
+		return false
+	}
+	for _, status := range statuses {
+		if status == nil || status.Status != HealthStatusHealthy {
+			return false
+		}
+	}
+	return true
 }
 
 // GetHealthStatus 获取集群健康状态

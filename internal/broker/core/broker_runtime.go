@@ -24,7 +24,6 @@ func (b *Broker) Start(ctx context.Context) error {
 	var (
 		err error
 	)
-
 	if err = b.startPublishRetry(b.runtime.ctx); err != nil {
 		return err
 	}
@@ -49,10 +48,19 @@ func (b *Broker) Start(ctx context.Context) error {
 	}
 
 	go b.deleteUnAliveClientTimeJob()
+	if b.config.cluster.Enable {
+		b.clients.backgroundTaskWg.Add(1)
+		go func(ctx context.Context) {
+			defer b.clients.backgroundTaskWg.Done()
+			b.clients.manager.RunOwnerChecks(ctx, b.state.sessionCenter, b.localNodeID())
+		}(b.runtime.ctx)
+	}
 
 	go b.listenWillMessage()
 
-	if _, ok := b.state.sessionCenter.(expiredSessionDeleter); ok {
+	if _, ok := b.state.sessionCenter.(interface {
+		DeleteExpiredSessions(context.Context, int64) ([]string, error)
+	}); ok {
 		go b.deleteExpiredSessionsJob()
 	}
 
@@ -92,13 +100,18 @@ func (b *Broker) Start(ctx context.Context) error {
 		_ = b.shared.manager.Start(b.runtime.ctx)
 	}
 
+	if executor, ok := b.delivery.publisher.(interface{ Start(context.Context) error }); ok {
+		if err := executor.Start(b.runtime.ctx); err != nil {
+			return err
+		}
+	}
 	if b.will.delayCenter != nil && b.will.delaySessionCenter != nil {
 		// scanner 依赖 Broker 生命周期 ctx，因此在 Start 阶段创建。
 		b.will.delayScanner = will_delay2.NewScanner(
 			b.runtime.ctx,
 			b.will.delayCenter,
 			b.will.delaySessionCenter,
-			b.will.messageChan,
+			b,
 			b.cluster.raft,
 			b.will.delayClusterID,
 			b.will.delayLocalNodeID,
@@ -177,8 +190,8 @@ func (b *Broker) acceptConn() {
 					delete(b.network.connections, acceptedConn)
 					b.clients.manager.DeleteClient(c)
 					b.network.mux.Unlock()
-					b.clients.wg.Done()
 					logger.Logger.Info().Str("client", c.MetaString()).Msg("client closed")
+					b.clients.wg.Done()
 				}()
 
 				b.network.mux.Lock()

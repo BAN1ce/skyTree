@@ -3,11 +3,31 @@ package plugin
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/BAN1ce/skyTree/logger"
 	packets "github.com/BAN1ce/skyTree/pkg/mqtt5"
 )
+
+func TestClientLifecycleHooksRunInRegistrationOrder(t *testing.T) {
+	var calls []string
+	plugins := &Plugins{ClientPlugin: ClientPlugin{
+		OnClientOnline: []OnClientOnline{
+			func(clientID string) { calls = append(calls, "online-1:"+clientID) },
+			func(clientID string) { calls = append(calls, "online-2:"+clientID) },
+		},
+		OnClientOffline: []OnClientOffline{
+			func(clientID string) { calls = append(calls, "offline:"+clientID) },
+		},
+	}}
+	plugins.DoClientOnline("client-a")
+	plugins.DoClientOffline("client-a")
+	want := []string{"online-1:client-a", "online-2:client-a", "offline:client-a"}
+	if !reflect.DeepEqual(calls, want) {
+		t.Fatalf("calls=%v want=%v", calls, want)
+	}
+}
 
 func TestDoReceivedConnectStopsOnFirstError(t *testing.T) {
 	logger.LoadForTest()

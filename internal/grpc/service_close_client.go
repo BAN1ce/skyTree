@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/BAN1ce/skyTree/internal/broker/client"
+	"github.com/BAN1ce/skyTree/internal/broker/systopic"
 	"github.com/BAN1ce/skyTree/logger"
 	"github.com/BAN1ce/skyTree/pkg/brokerapi/grpc/nodepb"
 	"github.com/BAN1ce/skyTree/pkg/metric"
@@ -71,7 +72,7 @@ func (s ServiceCloseClient) CloseClient(ctx context.Context, req *nodepb.CloseCl
 		metric.RecordCloseClientServerStage("read_client", result, readClientDuration)
 		metric.RecordCloseClientServerStage("close_with_session_taken_over", result, time.Since(closeStart))
 		deleteStart := time.Now()
-		s.clientManager.DeleteClient(c)
+		s.clientManager.DeleteClientWithReason(c, systopic.ReasonKicked)
 		metric.RecordCloseClientServerStage("delete_client", result, time.Since(deleteStart))
 	} else {
 		result = "not_found"

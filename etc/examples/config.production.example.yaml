@@ -1,0 +1,143 @@
+# SkyTree production security baseline example.
+# Replace paths, hosts, credentials, and storage endpoints for your environment.
+
+openapi:
+  enabled: true
+  addr: ":9526"
+  observability:
+    metrics_enabled: true
+    pprof_enabled: false
+  tls:
+    enabled: true
+    cert_file: "/etc/skytree/tls/api/tls.crt"
+    key_file: "/etc/skytree/tls/api/tls.key"
+    ca_file: "/etc/skytree/tls/api/ca.crt"
+    reload_interval: "5m"
+    mtls_auth_mode: "required"
+
+console:
+  enabled: false
+  username: ""
+  password: ""
+  control:
+    enabled: false
+    provider: "gardener"
+    base_url: ""
+    timeout: "3s"
+
+broker:
+  listeners:
+    - "tls://0.0.0.0:8883"
+    - "wss://0.0.0.0:8081"
+  connection_establishment_timeout: "30s"
+  max_connections: 50000
+  tls:
+    enabled: true
+    cert_file: "/etc/skytree/tls/broker/tls.crt"
+    key_file: "/etc/skytree/tls/broker/tls.key"
+    ca_file: "/etc/skytree/tls/broker/ca.crt"
+    reload_interval: "5m"
+    mtls_auth_mode: "optional"
+  keep_alive_seconds: 180
+  keep_alive_scan_interval: "10s"
+  read_batch_size: 200
+  persist_qos0: true
+  no_sub_topic_behavior: 0
+  connack:
+    receive_maximum: 65535
+    max_qos: 2
+    retain_available: 1
+    maximum_packet_size: 1048576
+    topic_alias_maximum: 10
+    wildcard_subscription_available: true
+    subscription_identifier_available: true
+    shared_subscription_available: true
+    server_keep_alive: 180
+  client_rate:
+    enabled: true
+    messages_per_second: 100
+    window_size: 10
+  message_retry:
+    max_retry_count: 3
+    interval: "30s"
+    max_timeout: "300s"
+    scheduler_interval: "1s"
+
+storage:
+  driver: "badger"
+  message_expire_days: 1
+  delivery_queue:
+    driver: "scylla"
+  payload:
+    driver: "scylla"
+  badger:
+    path: "/var/lib/skytree/badger"
+  cassandra:
+    hosts: ["scylla"]
+    port: 9042
+    keyspace: "skytree"
+    username: ""
+    password: ""
+    consistency: "LOCAL_QUORUM"
+    timeout: "3s"
+    connect_timeout: "3s"
+    num_conns: 8
+    auto_create_table: false
+
+delivery:
+  wake_max_wait: "3m"
+  wake_read_retry_max_attempts: 6
+  wake_read_retry_backoff_initial: "50ms"
+  wake_read_retry_backoff_max: "1s"
+  inflight_wait_tick: "1s"
+
+cluster:
+  enable: true
+  join: false
+  data_dir: "/var/lib/skytree/raft"
+  local_node_address: "${NODE_NAME}:8080"
+  local_node_id: 1
+  write_timeout: "5s"
+  member:
+    1: "skytree-node1:63001"
+    2: "skytree-node2:63001"
+    3: "skytree-node3:63001"
+  grpc:
+    addr: "0.0.0.0:8091"
+    endpoint: "${NODE_NAME}:8091"
+    allow_insecure: false
+    tls:
+      enabled: true
+      cert_file: "/etc/skytree/tls/grpc/tls.crt"
+      key_file: "/etc/skytree/tls/grpc/tls.key"
+      ca_file: "/etc/skytree/tls/grpc/ca.crt"
+      reload_interval: "5m"
+      mtls_auth_mode: "required"
+  health_check:
+    enabled: true
+    interval: "30s"
+    timeout: "5s"
+    max_retries: 3
+
+logging:
+  level: "info"
+  file: ""
+  max_size: 100
+  max_age: 30
+  max_backups: 10
+  compress: true
+  gin_mode: "release"
+  gin_console_output: false
+  startup_report: false
+
+plugins:
+  metric:
+    enabled: true
+  auth:
+    enabled: true
+    users_file: "/etc/skytree/auth/users.yaml"
+    packet:
+      enabled: false
+  acl:
+    enabled: false
+  custom: []

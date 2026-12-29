@@ -2,6 +2,7 @@ package consumer
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -62,6 +63,7 @@ type recordingDeliveryEvent struct {
 	publishTopic string
 	clientIDs    []string
 	kind         deliveryevent.Kind
+	err          error
 }
 
 func (e *recordingDeliveryEvent) AddListener(
@@ -90,7 +92,7 @@ func (e *recordingDeliveryEvent) NotifyToNode(
 	e.publishTopic = publishTopic
 	e.clientIDs = append([]string(nil), clientIDs...)
 	e.kind = kind
-	return nil
+	return e.err
 }
 
 func (e *recordingDeliveryEvent) NotifySharedWake(context.Context, delivery_notify.SharedWakePayload) error {
@@ -106,14 +108,15 @@ func (s *fakeTaskStore) SavePublishMessage(context.Context, time.Time, string, *
 	panic("not used")
 }
 
-func (s *fakeTaskStore) AppendClientTask(ctx context.Context, ts time.Time, clientID string, messageID uuid.UUID, plan delivery.ClientPlan) (uuid.UUID, bool, error) {
+func (s *fakeTaskStore) AppendClientTask(ctx context.Context, ts time.Time, clientID string, messageID uuid.UUID, plan delivery.ClientPlan) (uuid.UUID, store.DeliveryAppendStatus, error) {
 	s.calls++
 	s.lastPlan = plan
-	return uuid.New(), true, nil
+	return uuid.New(), store.DeliveryAppendInserted, nil
 }
 
 type fakeSharedStore struct {
-	markCalls int
+	markCalls   int
+	completeErr error
 }
 
 func (f *fakeSharedStore) EnsureSchema(context.Context) error { return nil }
@@ -153,6 +156,24 @@ func (f *fakeSharedStore) QueryShareGroupTaskByMessageID(context.Context, string
 	panic("not used")
 }
 
+func (f *fakeSharedStore) ClaimShareGroupTask(_ context.Context, taskID uuid.UUID, shareGroup string, assignment sharedsubscription.TaskAssignment) (*sharedsubscription.ShareGroupTask, bool, error) {
+	return &sharedsubscription.ShareGroupTask{
+		TaskID: taskID, MessageID: uuid.New(), ShareGroup: shareGroup, Status: sharedsubscription.TaskStatusAssigned,
+		AssignedClientID: assignment.ClientID, AssignedOwnerNodeID: assignment.OwnerNodeID,
+		DeliveryQoS: assignment.DeliveryQoS, SubscriptionIDs: assignment.SubscriptionIDs,
+		WinnerNoLocal: assignment.NoLocal, WinnerRAP: assignment.RAP,
+	}, true, nil
+}
+
+func (f *fakeSharedStore) ReadAssignedShareGroupTasks(context.Context, string, int) ([]*sharedsubscription.ShareGroupTask, error) {
+	return nil, nil
+}
+
+func (f *fakeSharedStore) CompleteAssignedShareGroupTask(context.Context, uuid.UUID, string, string) error {
+	f.markCalls++
+	return f.completeErr
+}
+
 type fakeSubCenter struct {
 	members    []*proto.ShareGroupMember
 	shareGroup string
@@ -172,6 +193,9 @@ func (f *fakeSubCenter) GetAllMatchTopicsForWildTopic(context.Context, *proto.Ge
 	panic("not used")
 }
 func (f *fakeSubCenter) DeleteClient(context.Context, *proto.DeleteClientRequest) (*proto.DeleteClientResponse, error) {
+	panic("not used")
+}
+func (f *fakeSubCenter) ForceDeleteClient(context.Context, string) error {
 	panic("not used")
 }
 func (f *fakeSubCenter) DeleteTopic(context.Context, *proto.DeleteTopicRequest) (*proto.DeleteTopicResponse, error) {
@@ -423,7 +447,7 @@ func TestSharedConsumer_ProcessTask_FiltersMembersByTopicFilter(t *testing.T) {
 	}
 }
 
-func TestSharedConsumer_ProcessTask_AssignsSharedTaskWithoutCompletingIt(t *testing.T) {
+func TestSharedConsumer_ProcessTask_MarksSharedTaskProcessedAfterAssignment(t *testing.T) {
 	ts := &fakeTaskStore{}
 	ss := &fakeSharedStore{}
 	taskID := uuid.New()
@@ -458,8 +482,72 @@ func TestSharedConsumer_ProcessTask_AssignsSharedTaskWithoutCompletingIt(t *test
 	if ts.lastPlan.ShareGroup != "g" || ts.lastPlan.SharedTaskID != taskID {
 		t.Fatalf("expected shared task metadata in client plan, got %+v", ts.lastPlan)
 	}
-	if ss.markCalls != 0 {
-		t.Fatalf("shared task should not be marked completed before client delivery finishes, got %d calls", ss.markCalls)
+	if ss.markCalls != 1 {
+		t.Fatalf("shared task should be marked processed after assignment, got %d calls", ss.markCalls)
+	}
+}
+
+func TestSharedConsumer_ProcessTask_ReturnsCompletionFailure(t *testing.T) {
+	completionErr := errors.New("completion unavailable")
+	c := &SharedSubscriptionConsumer{
+		shareGroup: "g", store: &fakeSharedStore{completeErr: completionErr}, taskStore: &fakeTaskStore{},
+		strategy: fakeSharedStrategy{
+			members: []*domain.OnlineShareGroupMember{{ShareGroup: "g", ClientID: "c1", TopicFilter: "a", OwnerNodeID: 1}},
+			options: domain.ResolvedClientOptions{DeliveryQoS: 1},
+		},
+		ctx: context.Background(), wakeClientFunc: func(string) {},
+	}
+	task := &sharedsubscription.ShareGroupTask{TaskID: uuid.New(), MessageID: uuid.New(), ShareGroup: "g", TopicFilter: "a", PublishQoS: 1, Status: sharedsubscription.TaskStatusPending}
+
+	err := c.processTask(task)
+	if !errors.Is(err, completionErr) {
+		t.Fatalf("processTask error = %v, want completion error", err)
+	}
+}
+
+func TestSharedConsumer_ProcessTask_DoesNotRollbackAfterWakeFailure(t *testing.T) {
+	ts := &fakeTaskStore{}
+	ss := &fakeSharedStore{}
+	ev := &recordingDeliveryEvent{err: context.DeadlineExceeded}
+	taskID := uuid.New()
+	c := &SharedSubscriptionConsumer{
+		shareGroup:  "g",
+		topicFilter: "a",
+		store:       ss,
+		taskStore:   ts,
+		strategy: fakeSharedStrategy{
+			members: []*domain.OnlineShareGroupMember{
+				{ShareGroup: "g", ClientID: "remote", TopicFilter: "a", OwnerNodeID: 2},
+			},
+			options: domain.ResolvedClientOptions{DeliveryQoS: 1, RAP: true},
+		},
+		ctx:           context.Background(),
+		localNodeID:   1,
+		deliveryEvent: ev,
+	}
+
+	task := &sharedsubscription.ShareGroupTask{
+		TaskID:      taskID,
+		ShareGroup:  "g",
+		TopicFilter: "a",
+		MessageID:   uuid.New(),
+		DeliveryQoS: 1,
+		PublishQoS:  1,
+		Status:      sharedsubscription.TaskStatusPending,
+		Timestamp:   time.Now(),
+	}
+
+	if err := c.processTask(task); err != nil {
+		t.Fatalf("processTask should not roll back after durable assignment: %v", err)
+	}
+	if ts.calls != 1 || ts.lastPlan.ClientID != "remote" {
+		t.Fatalf("expected one remote assignment, calls=%d plan=%+v", ts.calls, ts.lastPlan)
+	}
+	if ev.calls != 1 {
+		t.Fatalf("expected one wake attempt, got %d", ev.calls)
+	}
+	if ss.markCalls != 1 {
+		t.Fatalf("shared task should be marked processed despite wake failure, got %d calls", ss.markCalls)
 	}
 }
 

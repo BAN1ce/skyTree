@@ -3,6 +3,7 @@ syntax = "proto3";
 package proto;
 option go_package = "./;proto_topic";
 
+import "proto/proto_session/session.proto";
 
 
 
@@ -53,7 +54,19 @@ message ClusterSub{
   map<string, SubCore> cluster = 1;
   // ClientOwnerTokens is used for snapshotting the current fencing token for each client.
   map<string, string> ClientOwnerTokens = 2;
+  // ClientStates 是订阅树与 fencing 信息同一快照中的 client 逻辑状态。
+  map<string, ClientState> ClientStates = 3;
 
+}
+
+// ClientState 保存订阅中心用于校验写入和生成路由结果的同一份 client fence。
+message ClientState {
+  string OwnerToken = 1 [json_name = "owner_token"];
+  uint64 StateEpoch = 2 [json_name = "state_epoch"];
+  string LastTransitionID = 3 [json_name = "last_transition_id"];
+  bool Active = 4 [json_name = "active"];
+  // LastTransitionCreatedAtUnixNano 与 TransitionID 一起拒绝乱序重放的旧 transition。
+  int64 LastTransitionCreatedAtUnixNano = 5 [json_name = "last_transition_created_at_unix_nano"];
 }
 
 
@@ -68,6 +81,8 @@ enum TopicRequestType{
   DeleteTopic = 3;
   // SetClientOwnerToken updates the current ownership fencing token for a client.
   SetClientOwnerToken = 4;
+  // ApplyClientStateTransition 幂等应用 session center 产生的 client state transition。
+  ApplyClientStateTransition = 5;
 }
 
 message UpdateRequest{
@@ -89,11 +104,19 @@ message SubRequest{
   string ClientID = 2;
   // OwnerToken is a fencing token (UUID string) for this client connection.
   string OwnerToken = 3;
+  // StateEpoch 必须与订阅中心当前活动的逻辑 MQTT session 一致。
+  uint64 StateEpoch = 4;
+}
+
+message SubResult {
+  int32 GrantedQoS = 1; // -1 表示失败
+  bool Created = 2; // 仅本项成功且写入前不存在该精确过滤器时为 true
 }
 
 message SubResponse{
   map<string, int32>  Topics = 1;
   bool  Success = 2;
+  repeated SubResult Results = 3; // 与请求逐项对齐，保留重复过滤器
 }
 
 //
@@ -105,6 +128,8 @@ message UnSubRequest{
   string ShareGroup = 4;
   // OwnerToken is a fencing token (UUID string) for this client connection.
   string OwnerToken = 5;
+  // StateEpoch 与 OwnerToken 共同阻止旧连接修改新 session 的订阅。
+  uint64 StateEpoch = 6;
 }
 
 message UnSubResponse{
@@ -164,6 +189,34 @@ message ClientMatch{
   string ClientID = 1;
   int32 MaxQoS = 2;
   repeated MatchedSubscription Matched = 3;
+  // StateEpoch 与 Matched 来自同一次一致状态机读取。
+  uint64 StateEpoch = 4;
+}
+
+// ClientStateTransitionApplyStatus 表示派生存储应用 transition 的明确结果。
+enum ClientStateTransitionApplyStatus {
+  // ClientStateTransitionApplyStatus_CLIENT_STATE_TRANSITION_APPLY_UNSPECIFIED 是不可解释为成功的缺省结果。
+  CLIENT_STATE_TRANSITION_APPLY_UNSPECIFIED = 0;
+  // ClientStateTransitionApplyStatus_CLIENT_STATE_TRANSITION_APPLIED 表示本次请求首次应用 transition。
+  CLIENT_STATE_TRANSITION_APPLIED = 1;
+  // ClientStateTransitionApplyStatus_CLIENT_STATE_TRANSITION_ALREADY_APPLIED 表示相同 TransitionID 已经成功应用。
+  CLIENT_STATE_TRANSITION_ALREADY_APPLIED = 2;
+  // ClientStateTransitionApplyStatus_CLIENT_STATE_TRANSITION_STALE 表示 transition 已被更新的逻辑 session 覆盖且未修改状态。
+  CLIENT_STATE_TRANSITION_STALE = 3;
+}
+
+// ApplyClientStateTransitionRequest 请求订阅中心幂等应用一个持久 transition。
+message ApplyClientStateTransitionRequest {
+  session.ClientStateTransition Transition = 1 [json_name = "transition"];
+  // 仅单机订阅中心使用。零过期会话的订阅随连接结束，不进入快照。
+  bool ExpireOnDisconnect = 2;
+  // 同一逻辑会话从零过期改为持久时，和新 owner 一起提交原有订阅。
+  ClientSubTopic PromotedSubscriptions = 3;
+}
+
+// ApplyClientStateTransitionResponse 返回 apply、重复 apply 或 stale 的分类结果。
+message ApplyClientStateTransitionResponse {
+  ClientStateTransitionApplyStatus Status = 1 [json_name = "status"];
 }
 
 message GetAllMatchClientV2Response{
@@ -190,9 +243,14 @@ message GetSubTreeResponse{
 message DeleteClientRequest{
   string ClientID = 1;
   repeated string Topic = 2;
-  // OwnerToken is optional. When present, the server will only delete subscriptions
-  // if the stored owner token for this client matches (fencing). When empty, treat as force-delete.
+  // OwnerToken is required unless Force is true. When present, the server will only
+  // delete subscriptions if the stored owner token for this client matches (fencing).
   string OwnerToken = 3;
+  // Force bypasses owner-token fencing and clears subscriptions plus the stored owner token.
+  // Intended for broker admin paths after session expiry is confirmed.
+  bool Force = 4;
+  // StateEpoch 与 OwnerToken 共同 fence 旧 session 的延迟删除。
+  uint64 StateEpoch = 5;
 }
 
 // SetClientOwnerTokenRequest sets/overwrites the fencing token for a client.
@@ -225,10 +283,24 @@ message DeleteTopicResponse{
 
 message GetClientSubscriptionsRequest{
   string ClientID = 1;
+  // StateEpoch 限定只读取目标逻辑 MQTT session 的订阅。
+  uint64 StateEpoch = 2;
+  // OwnerToken 与 StateEpoch 共同限定业务读取所属的当前连接。
+  string OwnerToken = 3 [json_name = "owner_token"];
 }
 
 message GetClientSubscriptionsResponse{
   map<string, SubOption> Topics = 1; // key is topic filter
+}
+
+// GetClientSubscriptionsAdminRequest 描述 console/admin 的只读订阅查询。
+message GetClientSubscriptionsAdminRequest {
+  string ClientID = 1;
+}
+
+// GetClientSubscriptionsAdminResponse 返回 console/admin 可见的订阅快照。
+message GetClientSubscriptionsAdminResponse {
+  map<string, SubOption> Topics = 1;
 }
 
 // -----------------get share group members----------------- //
@@ -240,6 +312,10 @@ message GetShareGroupMembersRequest{
 message ShareGroupMember{
   string ClientID = 1;
   string TopicFilter = 2;
+  // StateEpoch 与成员资格来自同一状态机快照。
+  uint64 StateEpoch = 3;
+  // OwnerToken 与 StateEpoch、成员资格来自同一次状态机快照。
+  string OwnerToken = 4 [json_name = "owner_token"];
 }
 
 message GetShareGroupMembersResponse{

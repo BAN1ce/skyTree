@@ -9,7 +9,9 @@ import (
 	"github.com/BAN1ce/skyTree/proto/proto_will_delay"
 )
 
-// Center is an internal in-memory will-delay store for tests and lightweight local wiring.
+// Center 是 will delay 的内存存储实现。
+//
+// 它复用 internal/state.Core，主要用于测试和轻量本地组合，不提供重启恢复能力。
 type Center struct {
 	core *state.Core
 }
@@ -17,7 +19,7 @@ type Center struct {
 var _ willdelay.Center = (*Center)(nil)
 var _ willdelay.OwnerTaskDeleter = (*Center)(nil)
 
-// New creates a new in-memory Center.
+// New 创建内存版 will delay center。
 func New() *Center {
 	core := state.NewCore(1*time.Second, 3600)
 	return &Center{

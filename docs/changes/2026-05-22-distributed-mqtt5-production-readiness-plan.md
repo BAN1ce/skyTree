@@ -20,7 +20,7 @@ keywords:
 
 日期: 2026-05-22  
 范围: 功能完善度、可用性、可靠性、可维护性、缺陷清单和后续开发计划  
-状态: Phase 0 beta blockers implemented
+状态: Phase 0 部分完成。WAL 故障注入与 Scylla delivery E2E 已落地；**三节点故障注入验收（`make test-distributed`）尚未实现**。原计划描述的 K8s 版本从未落地，重做方案改为 docker-compose，见 `docs/changes/2026-06-29-distributed-fault-injection-docker-compose-plan.md`。本文中所有“已建立/已新增 K8s … test-distributed”的表述均为历史误记，已在下文逐条修正为真实状态。
 
 <!-- maintained-by: human+ai -->
 <!-- ai-generated-start -->
@@ -81,7 +81,7 @@ MQTT5 协议能力已经覆盖较多核心场景：
 
 | 优先级 | 缺口 | 影响 | 建议 |
 | --- | --- | --- | --- |
-| P0 | 缺少三节点端到端分布式验收套件 | 无法证明 leader 切换、节点宕机、网络抖动下消息语义可靠 | 已建立 K8s 默认 `make test-distributed` beta 验收入口。 |
+| P0 | 缺少三节点端到端分布式验收套件 | 无法证明 leader 切换、节点宕机、网络抖动下消息语义可靠 | **未实现**。计划基于 `deploy/docker` docker-compose 集群新增 `make test-distributed`，见专项重做方案。 |
 | P1 | 集群成员变更能力不完整 | 上线后扩缩容和替换节点风险高 | 明确是否支持动态 membership；若不支持，文档声明需要滚动重建。 |
 | P1 | Scylla backlog summary 尚未实现 | cluster overview 在生产存储模式下无法观察积压 | 为 Scylla queue store 实现 `DeliveryBacklogSummary`。 |
 | P1 | HTTP 管理面偏少 | 运维无法从 API 完成 drain、pause、节点状态诊断 | 增加 broker runtime、client/session、delivery backlog、shared group 状态 API。 |
@@ -96,13 +96,13 @@ MQTT5 协议能力已经覆盖较多核心场景：
 - `ResolveClientDeliverySpec` 明确禁止 cluster 模式使用 single-node Badger delivery queue，避免误用单机存储上线。
 - `docs/06-runbook.md` 已提供本地启动、测试命令、健康接口和 TLS checklist。
 - `api/api.http` 提供基础 API 调用样例。
-- `scripts/start-k8s-console.sh`、`scripts/mqtt_functional_test.sh`、`scripts/distributed_stress_test.sh` 提供 K8s 默认运维/验证脚本基础。
+- `make docker-up`/`docker-down`/`docker-logs`、`scripts/test_scylla_integration.sh`、`scripts/test_mqtt5_functional.sh` 提供 docker-compose 运维/验证脚本基础。（旧的 `scripts/start-k8s-console.sh` K8s 路径已不在维护面。）
 
 ### 4.2 可用性不足
 
 | 优先级 | 问题 | 影响 | 计划 |
 | --- | --- | --- | --- |
-| P1 | 多节点本地启动和故障演练不够标准化 | 新开发者和 SRE 难复现分布式问题 | 已固化 `make k8s-up`、`make k8s-status`、`make k8s-down`、`make test-distributed`。 |
+| P1 | 多节点本地启动和故障演练不够标准化 | 新开发者和 SRE 难复现分布式问题 | 本地多节点启动已由 `make docker-up`/`docker-down`/`docker-logs` 标准化；故障演练入口 `make test-distributed` **尚未实现**（docker-compose 重做计划中）。 |
 | P1 | cluster overview 在 Scylla 模式缺少 backlog 数据 | 生产模式下看不到核心投递积压 | 实现 Scylla backlog summary 并暴露到 `/api/v1/cluster/overview`。 |
 | P1 | 缺少上线前配置模板 | 容易遗漏 TLS、storage、health、metric 等关键项 | 增加 `etc/config.production.example.yaml`。 |
 | P2 | API 文档只覆盖基础示例 | 管理面使用成本高 | 补全 `docs/04-data-and-api.md` 的请求/响应示例。 |
@@ -127,10 +127,10 @@ MQTT5 协议能力已经覆盖较多核心场景：
 
 | 优先级 | 风险 | 证据/位置 | 影响 | 计划 |
 | --- | --- | --- | --- | --- |
-| P0 | 缺少真实三节点故障注入 | 已新增 K8s beta scenarios 和 Gardener cluster runner | 需在 beta 环境持续运行 | `make test-distributed`。 |
-| P0 | cluster 模式 delivery 依赖 Scylla，但一致性/幂等验收不完整 | 已新增真实 Scylla-backed delivery E2E | 需在 beta 环境持续运行 | `make test-scylla-integration`。 |
+| P0 | 缺少真实三节点故障注入 | **未实现**。Gardener cluster runner 目前仅有 K8s（kubectl）实现且 scenarios 标 `k8s-*`，未接任何 CI | 仍是上线阻断项 | 计划：docker-compose runner + `make test-distributed`，见专项方案。 |
+| P0 | cluster 模式 delivery 依赖 Scylla，但一致性/幂等验收不完整 | 已新增真实 Scylla-backed delivery E2E（`pkg/storage/delivery/scylla_integration_test.go`，`integration,scylla` tag） | 已在 `make beta-check` 门禁内，但默认 `go test ./...` 下会 skip | `make test-integration-scylla`（注意：真实 target 名是 `test-integration-scylla`）。 |
 | P1 | shared subscription leader/consumer 语义需跨节点验证 | `internal/broker/sharedsubscription/manager`、`consumer` 有本地测试，但缺少多节点 leader 切换测试 | 共享组可能重复消费或长时间 pending | 增加 leader renewal、consumer failover、processing timeout case。 |
-| P1 | owner token fencing 需要端到端验证 | session/sub-center 已有单元测试 | 跨节点 CloseClient 乱序可能关闭新连接 | 增加同 ClientID 快速重连 + 远程 close 延迟注入测试。 |
+| P1 | owner token fencing 需要端到端验证 | session/sub-center 已有单元测试；端到端同 ClientID 快速重连场景**未实现**（依赖 test-distributed） | 跨节点 CloseClient 乱序可能关闭新连接 | 随 docker-compose test-distributed 增加同 ClientID 快速重连 + 远程 close 延迟注入场景。 |
 | P1 | 健康检查采样和 shard 映射需回归 | `HostedClusterIDs` 已过滤本节点承载 cluster | 后续启用 delivery shards 时可能漏检或误报 | 固化 app 层和 raft registry 回归测试。 |
 | P2 | goroutine 生命周期整体审计不足 | 组件中存在多个 background scanner/consumer/runner | 停机、重启、测试环境可能泄漏 | 增加 leak/race focused tests，必要时引入 goleak。 |
 
@@ -162,12 +162,12 @@ MQTT5 协议能力已经覆盖较多核心场景：
 1. **缺少三节点分布式故障注入验收**
    - 类型: 可靠性缺陷
    - 影响: 无法证明 leader 切换、节点宕机、网络超时下 session、delivery、shared subscription 的语义正确。
-   - 状态: 已新增 `make test-distributed`，默认基于 K8s 三副本 StatefulSet，覆盖 leader pod kill、broker pod kill、节点恢复、同 ClientID 快速重连和 shared rollback beta 场景。
+   - 状态: **未实现**。Gardener 的 cluster runner 现仅有 K8s 实现（kubectl delete pod / port-forward），scenarios 命名为 `k8s-leader-pod-kill-recovers` 等且未接任何 CI 门禁；不存在 `make test-distributed` target。重做方案：基于 `deploy/docker` docker-compose 集群，覆盖 leader kill、节点 kill、恢复、同 ClientID 快速重连、shared rollback，详见 `docs/changes/2026-06-29-distributed-fault-injection-docker-compose-plan.md`。
 
 2. **Scylla-backed delivery 生产路径缺少 E2E 证明**
    - 类型: 功能/可靠性缺陷
    - 影响: cluster 模式强依赖 Scylla pair，但需要验证 payload/task/cursor/shared task 在真实 CQL 后端的一致性。
-   - 状态: 已新增 `make test-scylla-integration`，通过 K8s `svc/scylla` port-forward 运行真实 Scylla delivery E2E。
+   - 状态: 已实现，真实 target 名为 `make test-integration-scylla`，通过 docker-compose `scylla`/`scylla-init` 服务运行真实 Scylla delivery E2E（覆盖 payload、task、cursor、dedupe、shared rollback）；已纳入 `make beta-check`。仍需确认默认 `go test ./...` 不再 skip 此用例（见 Scylla 非 skip 项）。
 
 3. **commit 写入失败后的 WAL 语义需要明确**
    - 类型: 可靠性缺陷
@@ -220,43 +220,37 @@ MQTT5 协议能力已经覆盖较多核心场景：
 
 目标: 证明分布式核心语义在故障场景下可靠。
 
-当前 beta 阻断项验收入口:
+当前 beta 阻断项验收入口（真实状态）:
 
-- `make test-distributed`: 启动/复用 K8s 三副本 SkyTree + K8s 三节点 Scylla，运行 Gardener `beta` cluster scenarios。
-- `make test-scylla-integration`: 通过 K8s `svc/scylla` port-forward 验证 payload、task、cursor、dedupe 和 shared rollback。
-- `go test ./internal/localstate/walsm`: 覆盖 pending/commit replay 和 commit save failure 不 apply 内存状态。
-- `make beta-check`: 汇总 short、race core、Scylla integration 和 distributed beta。
-- `docs/changes/k8s-capacity-baseline.md`: 记录 Makefile K8s profile 的 1W 默认小集群和 10W/100W/1000W 连接资源估算。
+- `make test-distributed`: **尚未实现**。计划基于 `deploy/docker` docker-compose 集群（haproxy + 3 节点 + Scylla）运行 Gardener cluster scenarios，详见 docker-compose 重做方案。
+- `make test-integration-scylla`: 已实现，通过 docker-compose `scylla`/`scylla-init` 服务验证 payload、task、cursor、dedupe 和 shared rollback。
+- `go test ./internal/localstate/walsm`: 已实现，覆盖 pending/commit replay 和 commit save failure 不 apply 内存状态。
+- `make beta-check`: 已实现 = `ci` + `test-beta-assets` + `test-integration-scylla`；尚未包含 distributed（待 test-distributed 落地后并入）。
 
-Makefile K8s profile 的默认容量 baseline:
-
-- 1W 在线设备: SkyTree 3 x 1 vCPU/2Gi；Scylla 3 x 1 vCPU/2Gi；Scylla PVC 20Gi each。
-- 10W 在线设备: SkyTree 3 x 4 vCPU/8Gi；Scylla 3 x 4 vCPU/16Gi；Scylla PVC 200Gi each。
-- 100W 在线设备: SkyTree 8-12 x 8 vCPU/16Gi；Scylla 6-9 x 16 vCPU/64Gi；Scylla PVC 1TiB each 起步。
-- 1000W 在线设备: SkyTree 80-120 x 8-16 vCPU/24-32Gi；Scylla 24-60 x 16-32 vCPU/128Gi；需要多 AZ、分片、SLO、压测和 soak test 共同确认。
+> 历史说明：原文引用的 K8s 容量 baseline 和 `make k8s-*` 入口对应已废弃的 K8s 路径，均未实际落地。容量估算如仍需要，应在 docker-compose / 生产容量文档中重建，本节不再以“K8s profile 已存在”为前提。
 
 任务:
 
 1. 建立三节点集成测试环境。
-   - 状态: 已完成，K8s 为唯一默认验收路径。
-   - 输出: `make test-distributed`、`make k8s-up`、`make k8s-status`、`make k8s-down`。
-   - 覆盖: 三节点启动、leader 识别、健康检查、pod 停止、pod 恢复。
+   - 状态: **未完成**。docker-compose 三节点集群（`make docker-up`）已可用于手工冒烟，但没有自动化的故障注入验收入口。
+   - 目标输出: `make test-distributed`（docker-compose runner），替换从未落地的 `make k8s-*`。
+   - 覆盖: 三节点启动、leader 识别、健康检查、容器 kill、容器恢复。
 
 2. 验证 session owner fencing。
    - 场景: 同 ClientID 在节点 A/B 快速重连，旧节点延迟发送 CloseClient。
-   - 验收: `k8s-same-clientid-fast-reconnect` 证明新 owner 可接收后续消息。
+   - 验收: 计划新增 `dc-same-clientid-fast-reconnect` 场景，证明新 owner 可接收后续消息（**未实现**）。
 
 3. 验证 delivery 端到端幂等。
    - 场景: QoS1/QoS2 publish、payload 保存成功但 task append 重试、client runner 重启。
-   - 验收: Scylla E2E 覆盖 payload 保存/读取、task append/read、duplicate dedupe、cursor advance/read。
+   - 验收: Scylla E2E 已覆盖 payload 保存/读取、task append/read、duplicate dedupe、cursor advance/read。
 
 4. 验证 shared subscription failover。
    - 场景: shared group leader 停止、processing task 超时、consumer 迁移。
-   - 验收: `k8s-shared-subscription-processing-rollback` 和 Scylla E2E 覆盖 shared rollback。
+   - 验收: Scylla E2E 已覆盖 shared rollback；跨节点 leader failover 场景计划新增 `dc-shared-subscription-processing-rollback`（**未实现**）。
 
 5. 补 WAL 故障注入。
    - 场景: validator reject、commit save fail、committed/uncommitted pending replay。
-   - 验收: commit save failure 不改变内存状态；无 commit marker 的 pending entry 不 replay。
+   - 验收: 已实现，commit save failure 不改变内存状态；无 commit marker 的 pending entry 不 replay（`internal/localstate/walsm/engine_test.go`）。需要把它固化为显式回归门禁。
 
 ### Phase 1: 生产可用性补齐
 
@@ -347,31 +341,31 @@ Makefile K8s profile 的默认容量 baseline:
 
 ## 10. 建议验证命令
 
-当前已有基础命令：
+当前已有命令（真实存在于 Makefile）：
 
 ```bash
 make test-configs
-make test-short
+make test-unit
 make test-race-core
-make ci
-```
-
-建议新增命令：
-
-```bash
-make test-distributed
-make test-scylla-integration
 make test-mqtt5-compliance
-make test-soak-short
+make test-mqtt5-functional
+make test-integration-scylla   # Scylla delivery E2E（docker-compose）
+make ci                        # = test-configs + lint + govulncheck + test-unit + test-race-core + test-mqtt5-compliance + test-mqtt5-functional
+make beta-check                # = ci + test-beta-assets + test-integration-scylla
 ```
 
-建议新增脚本：
+待新增命令（尚未实现，docker-compose 方案）：
 
 ```bash
-scripts/test_distributed_cluster.sh
-scripts/fault_kill_leader.sh
-scripts/fault_delay_grpc.sh
-scripts/check_cluster_readiness.sh
+make test-distributed          # docker-compose 三节点故障注入验收
+make test-mqtt5-interop        # 已存在但仅作可选 smoke，计划提升为 release 门禁
+```
+
+待新增脚本（docker-compose 方案，尚未存在）：
+
+```bash
+scripts/test_distributed_cluster.sh   # 起/复用 docker-compose 集群并跑 Gardener cluster scenarios
+scripts/fault_inject.sh               # docker kill/stop/pause + 恢复封装（替换 kubectl 版本）
 ```
 
 ## 11. Review Card

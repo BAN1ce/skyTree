@@ -9,6 +9,31 @@ import (
 	"github.com/BAN1ce/skyTree/proto/proto_session"
 )
 
+func TestExpiredSessionDoesNotCreateBlockingCleanupJob(t *testing.T) {
+	core := NewCore()
+	ctx := context.Background()
+	now := time.Now()
+	if _, err := core.openSessionForTest(ctx, &proto_session.OpenSessionForConnectRequest{ClientID: "client-a", SessionExpiryInterval: 1, NowUnixNano: now.UnixNano()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := core.SaveOfflineState(ctx, &proto_session.SaveOfflineStateRequest{ClientID: "client-a", SessionExpiryInterval: 1, NowUnixNano: now.UnixNano()}); err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := core.DeleteExpiredSessions(ctx, now.Add(2*time.Second).UnixNano())
+	if err != nil {
+		t.Fatalf("delete expired sessions: %v", err)
+	}
+	if len(deleted) != 1 || deleted[0] != "client-a" {
+		t.Fatalf("deleted = %v, want client-a", deleted)
+	}
+	if _, err := core.openSessionForTest(ctx, &proto_session.OpenSessionForConnectRequest{ClientID: "client-a", NowUnixNano: now.Add(2 * time.Second).UnixNano()}); err != nil {
+		t.Fatalf("same client should reconnect without cleanup gate: %v", err)
+	}
+	if _, err := core.openSessionForTest(ctx, &proto_session.OpenSessionForConnectRequest{ClientID: "client-b", NowUnixNano: now.Add(2 * time.Second).UnixNano()}); err != nil {
+		t.Fatalf("other client must remain available: %v", err)
+	}
+}
+
 func init() {
 	if logger.Logger == nil {
 		logger.LoadForTest()
@@ -20,7 +45,7 @@ func TestSaveOfflineStateDeletesSessionWhenExpiryIsZero(t *testing.T) {
 	ctx := context.Background()
 	now := time.Unix(100, 0).UnixNano()
 
-	if _, err := core.OpenSessionForConnect(ctx, &proto_session.OpenSessionForConnectRequest{
+	if _, err := core.openSessionForTest(ctx, &proto_session.OpenSessionForConnectRequest{
 		ClientID:              "client-a",
 		SessionExpiryInterval: 60,
 		NowUnixNano:           now,
@@ -51,7 +76,7 @@ func TestReadSessionHidesExpiredOfflineSessionWithoutDeletingLocally(t *testing.
 	ctx := context.Background()
 	now := time.Unix(100, 0).UnixNano()
 
-	if _, err := core.OpenSessionForConnect(ctx, &proto_session.OpenSessionForConnectRequest{
+	if _, err := core.openSessionForTest(ctx, &proto_session.OpenSessionForConnectRequest{
 		ClientID:              "client-a",
 		SessionExpiryInterval: 1,
 		NowUnixNano:           now,
@@ -147,7 +172,7 @@ func TestDeleteExpiredSessionsRemovesOnlyExpiredOfflineSessions(t *testing.T) {
 	now := time.Unix(100, 0).UnixNano()
 
 	for _, clientID := range []string{"expired-a", "active-b"} {
-		if _, err := core.OpenSessionForConnect(ctx, &proto_session.OpenSessionForConnectRequest{
+		if _, err := core.openSessionForTest(ctx, &proto_session.OpenSessionForConnectRequest{
 			ClientID:              clientID,
 			SessionExpiryInterval: 1,
 			NowUnixNano:           now,
@@ -203,14 +228,14 @@ func TestSaveOfflineStateIgnoresStaleOwnerToken(t *testing.T) {
 	now := time.Unix(100, 0).UnixNano()
 	clientID := "client-a"
 
-	if _, err := core.OpenSessionForConnect(ctx, &proto_session.OpenSessionForConnectRequest{
+	if _, err := core.openSessionForTest(ctx, &proto_session.OpenSessionForConnectRequest{
 		ClientID:              clientID,
 		SessionExpiryInterval: 60,
 		NowUnixNano:           now,
 	}); err != nil {
 		t.Fatalf("open session: %v", err)
 	}
-	if _, err := core.TakeOverSessionOwner(ctx, &proto_session.TakeOverSessionOwnerRequest{
+	if _, err := core.takeOverSessionOwnerForTest(ctx, &proto_session.TakeOverSessionOwnerRequest{
 		Owner: &proto_session.SessionOwner{
 			ClientID:   clientID,
 			NodeID:     1,

@@ -80,7 +80,11 @@ message UnfinishedMessage {
   bytes PublishPacket = 8 [json_name = "publish_packet"];
 
   // PUBREC reason code already sent for incoming QoS2 messages waiting for PUBREL.
+  int64 DeliverySeq = 10;
+  string DeliveryTaskID = 11;
   uint32 AckReasonCode = 9 [json_name = "ack_reason_code"];
+  // Single-node queue position, paired with DeliveryTaskID when DeliverySeq is absent.
+  int64 DeliveryTaskUnixNano = 12;
 }
 
 // OutgoingReplayCursor records the earliest downlink QoS1 delivery task that
@@ -106,6 +110,35 @@ message Session {
   int64 ExpireAtUnixNano = 5 [json_name = "expire_at_unix_nano"];
   // Earliest ordinary outgoing QoS1 delivery task to replay.
   optional OutgoingReplayCursor OutgoingReplayCursor = 6 [json_name = "outgoing_replay_cursor"];
+  // StateEpoch 标识逻辑 MQTT session 版本；普通网络重连不会改变它。
+  uint64 StateEpoch = 7 [json_name = "state_epoch"];
+  // LastConnectTransition is the CONNECT transition last applied for this session.
+  // A retried Raft/WAL propose with the same OwnerToken must return this unchanged
+  // so Clean Start and takeover side effects are not applied twice.
+  optional ClientStateTransition LastConnectTransition = 8 [json_name = "last_connect_transition"];
+}
+
+// ClientStateTransitionKind 表示逻辑 session 派生状态的生命周期动作。
+enum ClientStateTransitionKind {
+  // ClientStateTransitionKind_CLIENT_STATE_TRANSITION_UNSPECIFIED 是不可执行的缺省值，状态机必须拒绝它。
+  CLIENT_STATE_TRANSITION_UNSPECIFIED = 0;
+  // ClientStateTransitionKind_CLIENT_STATE_TRANSITION_ACTIVATE 首次建立一个新的逻辑 MQTT session。
+  CLIENT_STATE_TRANSITION_ACTIVATE = 1;
+  // ClientStateTransitionKind_CLIENT_STATE_TRANSITION_REPLACE 由 Clean Start 原子替换旧逻辑 session。
+  CLIENT_STATE_TRANSITION_REPLACE = 2;
+  // ClientStateTransitionKind_CLIENT_STATE_TRANSITION_RETIRE 使 expiry 或 corrupted session 对应的旧 epoch 失效。
+  CLIENT_STATE_TRANSITION_RETIRE = 3;
+}
+
+// ClientStateTransition 是跨 session、subscription 和 delivery 存储恢复的持久幂等凭据。
+message ClientStateTransition {
+  string TransitionID = 1 [json_name = "transition_id"];
+  string ClientID = 2 [json_name = "client_id"];
+  ClientStateTransitionKind Kind = 3 [json_name = "kind"];
+  uint64 FromEpoch = 4 [json_name = "from_epoch"];
+  uint64 ToEpoch = 5 [json_name = "to_epoch"];
+  string OwnerToken = 6 [json_name = "owner_token"];
+  int64 CreatedAtUnixNano = 7 [json_name = "created_at_unix_nano"];
 }
 
 // SessionOwner 表示运行时 ownership / 路由状态。
@@ -121,6 +154,10 @@ message SessionOwner {
 message ClusterSessions {
   map<string, Session> Sessions = 1;
   map<string, SessionOwner> Owners = 2;
+  // StateSequence 在 Raft 记录已分配序号，单机快照记录预留序号上限。
+  uint64 StateSequence = 5;
+  // 降级一致模型下不再持久化 CONNECT 阻塞 gate。
+  // subscription / delivery 残留只能通过 state_epoch 和 owner_token fencing 被隔离。
 }
 
 // ============================================================================
@@ -140,6 +177,10 @@ enum SessionRequestType {
   // Periodic in-flight commit of downlink delivery progress while the client is online.
   // Unlike SAVE_OFFLINE_STATE it must not change owner online state or the offline expiry.
   COMMIT_OUTGOING_PROGRESS = 9;
+  // ACQUIRE_SESSION_STATE_FOR_CONNECT 用于 Raft 和旧版单机 WAL 重放。
+  ACQUIRE_SESSION_STATE_FOR_CONNECT = 10;
+  // 仅供单机 WAL 使用，记录已确定的持久会话或预留逻辑序号段。
+  LOCAL_SESSION_COMMIT = 11;
 }
 
 // SessionRequest 通用会话请求
@@ -177,6 +218,27 @@ message TakeOverSessionOwnerResponse {
   SessionOwner PreviousOwner = 1;
   bool PreviousOwnerExists = 2;
   SessionOwner Owner = 3;
+}
+
+// AcquireSessionStateForConnectRequest 合并连接时的 session 状态变更和 owner takeover。
+message AcquireSessionStateForConnectRequest {
+  string ClientID = 1 [json_name = "client_id"];
+  optional WillMessage WillMessage = 2 [json_name = "will_message"];
+  uint32 SessionExpiryInterval = 3 [json_name = "session_expiry_interval"];
+  int64 NowUnixNano = 4 [json_name = "now_unix_nano"];
+  bool CleanStart = 5 [json_name = "clean_start"];
+  SessionOwner Owner = 6 [json_name = "owner"];
+}
+
+// AcquireSessionStateForConnectResponse 返回同一次 Raft apply 产生的 session、owner 和 transition。
+message AcquireSessionStateForConnectResponse {
+  Session OldSession = 1 [json_name = "old_session"];
+  bool OldSessionExists = 2 [json_name = "old_session_exists"];
+  Session Session = 3 [json_name = "session"];
+  SessionOwner PreviousOwner = 4 [json_name = "previous_owner"];
+  bool PreviousOwnerExists = 5 [json_name = "previous_owner_exists"];
+  SessionOwner Owner = 6 [json_name = "owner"];
+  ClientStateTransition Transition = 7 [json_name = "transition"];
 }
 
 message ReplaceSessionStateOnCleanStartRequest {
@@ -280,4 +342,11 @@ message ReadSessionOwnerItem {
 
 message ReadSessionOwnersResponse {
   repeated ReadSessionOwnerItem Items = 1 [json_name = "items"];
+}
+
+message LocalSessionCommit {
+  // EpochLimit 非零时只写序号上限，不包含客户端数据。
+  uint64 EpochLimit = 1;
+  Session Session = 2;
+  SessionOwner Owner = 3;
 }

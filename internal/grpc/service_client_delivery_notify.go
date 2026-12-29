@@ -3,6 +3,7 @@ package grpc
 import (
 	"context"
 	"fmt"
+	"github.com/BAN1ce/skyTree/internal/broker/delivery"
 
 	"github.com/BAN1ce/skyTree/internal/broker/delivery/event"
 	delivery_notify "github.com/BAN1ce/skyTree/internal/broker/delivery/notify"
@@ -16,6 +17,7 @@ import (
 
 // ServiceClientDeliveryNotify handles node-to-node notifications for client delivery runner.
 type ServiceClientDeliveryNotify struct {
+	QueueWriter *delivery.QueueWriter
 	nodepb.UnimplementedClientDeliveryNotifyServer
 	localEvent *eventbus.EventCenter[*delivery_event.Notify]
 	sharedWake sharedWakeProvider
@@ -127,4 +129,11 @@ func toClientDeliveryOptions(in map[string]*nodepb.ClientDeliveryOptions) map[st
 		}
 	}
 	return out
+}
+
+func (s *ServiceClientDeliveryNotify) Append(ctx context.Context, r *nodepb.AppendQueueRequest) (*nodepb.AppendQueueResponse, error) {
+	if s.QueueWriter == nil {
+		return nil, fmt.Errorf("queue writer unavailable")
+	}
+	return s.QueueWriter.AppendLocal(ctx, r)
 }

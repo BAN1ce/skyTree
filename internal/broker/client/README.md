@@ -1,4 +1,4 @@
-# core/client 目录说明
+# client 目录说明
 
 ## 目录职责
 - 实现单个 MQTT 连接的完整协议状态机和连接生命周期。
@@ -16,6 +16,7 @@
 ## 阅读建议
 1. 从 `handleConnect` 进入，顺到 `StartClientDeliveryRunner`。
 2. 再看 `handlePublish`、`handleSub` 和 QoS ACK 流程。
+3. 需要理解跨节点接管时，再结合 `staterouter/README.md` 阅读 owner token 流程。
 
 ---
 
@@ -135,17 +136,17 @@ flowchart TD
 
 当 `CleanStart=false` 且 `SessionPresent=true` 重连时（`outgoing_inflight_restore.go`）：
 
-- 从 session 恢复尚未完成的 outgoing inflight（QoS2 / retained-QoS1），并按状态重发 PUBLISH 或 PUBREL；普通 QoS1 通过 **replay cursor** 从游标位置重放。
+- 从 session 恢复 QoS 1 和 QoS 2 的未完成报文，按原 Packet ID 和握手阶段重传。旧会话中只有回放游标的记录仍按位置恢复。
 - 这些被恢复的 inflight 条目标记为 `PersistedInSession=true`，因此它们被 ACK 后才会发 session 的 `RemoveOutgoingUnfinished` 清理；在线期间新发送、同会话内确认的消息则不会逐条写/删 session（详见下文优化说明）。
 
 ### 2.6 下行进度的周期性提交（防意外宕机重放）
 
-QoS1 重放游标（`OutgoingReplayCursor`）和 QoS2/retained 的未完成 inflight 列表，默认只在**优雅断开**时通过 `SaveOfflineState` 写入 session（raft）。一旦进程**意外宕机**（`close()` 没机会执行），session 里的进度就是陈旧的，重连后可能从很早的位置重放，造成瞬时洪峰。
+断开连接时通过 `SaveOfflineState` 保存未确认消息。进程意外退出可能来不及执行这一步，重连后只能从上次成功提交的快照恢复。
 
 为此引入**在线期间的周期性进度提交**（`outgoing_progress_commit.go` 的 `commitOutgoingProgressToSession`），把同一份进度按规则提前固化到 session：
 
 - **触发规则（任一先满足即提交）**：自上次提交起累计的下行终态 ACK（QoS1 PUBACK / QoS2 PUBCOMP）达到 `OutgoingCommitMaxAcks`（默认 500）；或距上次提交超过 `OutgoingCommitInterval`（默认 5s）。计数在 `advanceAckedOutgoingInflight` 里累加，时间维度在 delivery runner 循环里检查（空闲时会把等待上限收敛到提交间隔，保证按时提交）。
-- **覆盖两种 QoS**：QoS1 提交重放游标（按位置重放）；QoS2/retained 提交在飞的未完成条目（带 PacketID 和握手阶段，恢复时按阶段精确重传，保持精确一次）。在飞条目数受下行 Receive Maximum 窗口限制，所以单次提交负载很小。
+- QoS 1 和 QoS 2 均保存未完成条目的 Packet ID、任务标识和握手阶段。序号队列按 Seq 查找，单机 Badger 按时间戳和任务标识分页。
 - **专用的轻量 raft 写**：走 `CHECKPOINT/COMMIT_OUTGOING_PROGRESS`（`CommitOutgoingProgress`），只更新出站进度，**不触碰**遗嘱、会话过期、上行未完成消息或所有者在线状态——区别于带下线副作用的 `SaveOfflineState`。
 - **异步、去抖、防僵尸**：提交在独立 goroutine 中执行，不阻塞 ACK 主路径；`outgoingCommitInFlight` 原子标志保证同一时刻只有一个提交在写；无新增 ACK 时跳过；写请求带 `OwnerToken`，被接管的旧连接无法覆盖新 owner 的进度。
 

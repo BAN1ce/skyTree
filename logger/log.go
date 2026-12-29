@@ -5,6 +5,7 @@ import (
 	stdlog "log"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"github.com/BAN1ce/skyTree/config"
@@ -37,17 +38,48 @@ func (c *DefaultCtxHook) Run(e *zerolog.Event, level zerolog.Level, message stri
 	}
 }
 
+func init() {
+	zerolog.TimeFieldFormat = time.RFC3339Nano
+}
+
+// SkyLogger 对外保持同一个 zerolog 实例，重载只替换后台配置。
 type SkyLogger struct {
 	zerolog.Logger
+	target logTarget
+}
+
+type logState struct {
+	output io.Writer
 	config config.Log
 	hook   zerolog.Hook
 }
 
-func newDefaultLogger() *SkyLogger {
-	return &SkyLogger{
-		Logger: zerolog.Nop(),
-		config: defaultLogConfig(),
+type logTarget struct {
+	current atomic.Pointer[logState]
+}
+
+func (t *logTarget) Write(p []byte) (int, error) {
+	return t.current.Load().output.Write(p)
+}
+
+func (t *logTarget) Run(e *zerolog.Event, level zerolog.Level, message string) {
+	if hook := t.current.Load().hook; hook != nil {
+		hook.Run(e, level, message)
 	}
+}
+
+func newDefaultLogger() *SkyLogger {
+	l := &SkyLogger{}
+	l.target.current.Store(&logState{output: io.Discard, config: defaultLogConfig()})
+	l.Logger = zerolog.New(&l.target).With().Timestamp().Logger().Hook(&l.target)
+	return l
+}
+
+func (l *SkyLogger) snapshot() *logState {
+	if state := l.target.current.Load(); state != nil {
+		return state
+	}
+	return &logState{output: io.Discard, config: defaultLogConfig()}
 }
 
 func defaultLogConfig() config.Log {
@@ -90,7 +122,6 @@ func LoadWithHook(hook zerolog.Hook, cfg config.Log) {
 
 	// 设置全局日志级别
 	zerolog.SetGlobalLevel(level)
-	zerolog.TimeFieldFormat = time.RFC3339Nano
 
 	// 创建日志输出器
 	consoleOutput := zerolog.ConsoleWriter{
@@ -118,35 +149,25 @@ func LoadWithHook(hook zerolog.Hook, cfg config.Log) {
 		}
 	}
 
-	logger := zerolog.New(output).With().Timestamp().Logger()
-
-	// 如果提供了hook，则应用它
-	if hook != nil {
-		logger = logger.Hook(hook)
-	}
-
-	Logger = &SkyLogger{
-		Logger: logger,
-		config: cfg,
-		hook:   hook,
-	}
+	Logger.target.current.Store(&logState{output: output, config: cfg, hook: hook})
 }
 
 // GetConfig 获取当前日志配置
 func (l *SkyLogger) GetConfig() config.Log {
-	return l.config
+	return l.snapshot().config
 }
 
 // Reload 重新加载日志配置
 func (l *SkyLogger) Reload() {
-	LoadWithHook(l.hook, l.config)
+	state := l.snapshot()
+	LoadWithHook(state.hook, state.config)
 	// Ensure Dragonboat log level is synced after reload.
 	SyncDragonboatLogLevelFromSkyLogger()
 }
 
 // ReloadWithHook 使用新的hook重新加载日志配置
 func (l *SkyLogger) ReloadWithHook(hook zerolog.Hook) {
-	LoadWithHook(hook, l.config)
+	LoadWithHook(hook, l.snapshot().config)
 	// Ensure Dragonboat log level is synced after reload.
 	SyncDragonboatLogLevelFromSkyLogger()
 }
@@ -165,5 +186,5 @@ func (l *SkyLogger) SetLevel(level string) error {
 
 // GetHook 获取当前使用的hook
 func (l *SkyLogger) GetHook() zerolog.Hook {
-	return l.hook
+	return l.snapshot().hook
 }

@@ -5,9 +5,11 @@ import (
 	"testing"
 
 	"github.com/BAN1ce/skyTree/internal/broker/staterouter"
+	"github.com/BAN1ce/skyTree/pkg/brokerapi/persistence"
 	brokerpublish "github.com/BAN1ce/skyTree/pkg/brokerapi/publish"
 	"github.com/BAN1ce/skyTree/pkg/brokerapi/session"
 	"github.com/BAN1ce/skyTree/pkg/brokerapi/subscription"
+	"github.com/BAN1ce/skyTree/proto/proto_session"
 )
 
 type testStateRouter struct {
@@ -74,6 +76,15 @@ func (r *testStateRouter) ClosePreviousOwner(context.Context, staterouter.CloseP
 
 var _ staterouter.Client = (*testStateRouter)(nil)
 
+type noopDeliveryTransitions struct{}
+
+func (noopDeliveryTransitions) ApplyClientStateTransition(
+	context.Context,
+	*proto_session.ClientStateTransition,
+) (persistence.ClientStateTransitionApplyStatus, error) {
+	return persistence.ClientStateTransitionApplied, nil
+}
+
 func newTestInProcessStateRouter(
 	t *testing.T,
 	sessionCenter session.Center,
@@ -81,8 +92,9 @@ func newTestInProcessStateRouter(
 ) staterouter.Client {
 	t.Helper()
 	router, err := staterouter.NewInProcessClient(staterouter.InProcessDependencies{
-		SessionCenter:      sessionCenter,
-		SubscriptionCenter: subscriptionCenter,
+		SessionCenter:       sessionCenter,
+		SubscriptionCenter:  subscriptionCenter,
+		DeliveryTransitions: noopDeliveryTransitions{},
 		PublishRoute: func(context.Context, staterouter.RoutePublishRequest) error {
 			return nil
 		},

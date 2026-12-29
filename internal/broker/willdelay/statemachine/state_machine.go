@@ -12,12 +12,14 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// StateMachine applies will-delay updates for local WAL and Raft-backed stores.
+// StateMachine 将 will delay 更新应用到 state.Core。
+//
+// 本地 WAL 和 Raft 集群共用该状态机，保证任务增删、到期查询和快照语义一致。
 type StateMachine struct {
 	core *state.Core
 }
 
-// New creates a new StateMachine.
+// New 创建 will delay 状态机。
 func New() *StateMachine {
 	core := state.NewCore(1*time.Second, 3600)
 	return &StateMachine{
@@ -43,7 +45,7 @@ func (s *StateMachine) ValidateUpdate(bytes []byte) error {
 	}
 }
 
-// Update handles write requests.
+// Update 处理 will delay 写请求。
 func (s *StateMachine) Update(bytes []byte) (dbsm.Result, error) {
 	var (
 		req    = &proto_will_delay.WillDelayRequest{}
@@ -96,6 +98,9 @@ func (s *StateMachine) Update(bytes []byte) (dbsm.Result, error) {
 
 // Lookup handles read requests for due tasks.
 func (s *StateMachine) Lookup(i interface{}) (interface{}, error) {
+	if q, ok := i.(state.HasTaskQuery); ok {
+		return s.core.HasTask(q.ClientID), nil
+	}
 	req, ok := i.(*proto_will_delay.WillDelayRequest)
 	if !ok {
 		logger.Logger.Error().Msg("invalid request type for Lookup")
@@ -118,7 +123,6 @@ func (s *StateMachine) Lookup(i interface{}) (interface{}, error) {
 			dueClientIDs = append(dueClientIDs, task.GetClientID())
 		}
 	}
-
 	response := &proto_will_delay.WillDelayResponse{
 		DueClientIDs: dueClientIDs,
 		DueTasks:     dueTasks,

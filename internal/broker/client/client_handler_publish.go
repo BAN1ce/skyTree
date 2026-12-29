@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -13,6 +14,7 @@ import (
 	brokerpublish "github.com/BAN1ce/skyTree/pkg/brokerapi/publish"
 	"github.com/BAN1ce/skyTree/pkg/brokerapi/subscription"
 	"github.com/BAN1ce/skyTree/pkg/metric"
+	"github.com/BAN1ce/skyTree/pkg/extension"
 	packets "github.com/BAN1ce/skyTree/pkg/mqtt5"
 	topicutil "github.com/BAN1ce/skyTree/pkg/mqtt5/topic"
 	"github.com/google/uuid"
@@ -33,11 +35,11 @@ func (i *InnerHandler) handlePublish(ctx context.Context, p *packets.Publish) er
 	if handled, err := i.handleRepeatedPublish(p); handled || err != nil {
 		return err
 	}
-	if i.rejectPublishByPlugin(ctx, p) {
-		return nil
-	}
 	if err := i.enforcePublishCapabilities(p); err != nil {
 		return err
+	}
+	if i.rejectPublishByPlugin(ctx, p) {
+		return nil
 	}
 	if err := i.enforceIncomingPublishRate(); err != nil {
 		return err
@@ -122,6 +124,12 @@ func (i *InnerHandler) validatePublishEnvelope(p *packets.Publish, topic string)
 		_ = i.client.close()
 		return ErrProtocolError
 	}
+	// MQTT 规范:以 '$' 开头的主题为服务端保留,客户端不得发布(含 $SYS、$share)。
+	if strings.HasPrefix(topic, "$") {
+		_ = i.client.write(&clientcap.WritePacket{Packet: disconnectForTopicNameInvalid("client must not publish to reserved $ topic")})
+		_ = i.client.close()
+		return ErrProtocolError
+	}
 	if topicutil.HasWildcard(topic) {
 		_ = i.client.write(&clientcap.WritePacket{Packet: disconnectForTopicNameInvalid("topic name contains wildcard")})
 		_ = i.client.close()
@@ -141,7 +149,7 @@ func (i *InnerHandler) rejectPublishByPlugin(ctx context.Context, p *packets.Pub
 		return false
 	}
 	if err := i.client.component.plugin.DoReceivedPublish(ctx, i.client.getID(), p); err != nil {
-		i.denyPublish(p)
+		i.denyPublish(p, err)
 		return true
 	}
 	return false
@@ -310,6 +318,7 @@ func (i *InnerHandler) dispatchLivePublish(p *packets.Publish, topic string) err
 	if i.client.component == nil || i.client.component.stateRouter == nil {
 		return fmt.Errorf("state router is nil")
 	}
+	_, reused := i.client.incomingQoS1MessageIDs[p.PacketID]
 	livePublish := clonePublishForLiveDelivery(p)
 	if err := i.client.component.stateRouter.RoutePublish(i.client.getCtx(), staterouter.RoutePublishRequest{
 		BrokerNodeID: i.client.clusterRuntimeConfig().LocalNodeID,
@@ -319,7 +328,7 @@ func (i *InnerHandler) dispatchLivePublish(p *packets.Publish, topic string) err
 			Publish:      livePublish,
 			SendClientID: i.client.getID(),
 			Duplicate:    p.Duplicate,
-			MessageID:    i.qos1DeliveryMessageID(p),
+			MessageID:    i.qos1DeliveryMessageID(p), FreshQoS1ID: p.QoS == 1 && !reused,
 		},
 	}); err != nil {
 		logger.Logger.Error().Str("topic", topic).Msg(err.Error())
@@ -396,9 +405,20 @@ func (i *InnerHandler) noMatchingSubscribers(ctx context.Context, topic string) 
 }
 
 // denyPublish 在 ACL/插件拒绝 PUBLISH 后按 QoS 生成协议层拒绝响应。
-func (i *InnerHandler) denyPublish(p *packets.Publish) {
+func (i *InnerHandler) denyPublish(p *packets.Publish, cause error) {
 	if p == nil {
 		return
+	}
+	reasonCode := byte(packets.PubackNotAuthorized)
+	reasonString := "publish not authorized"
+	var rejected *extension.PublishRejected
+	// MQTT failure reason codes are in 0x80..0xFF. Plugin RejectPublish must pass those through
+	// (e.g. 0x97 Quota Exceeded); success codes (<0x80) are ignored as invalid rejection codes.
+	if errors.As(cause, &rejected) && rejected != nil && rejected.ReasonCode >= 0x80 {
+		reasonCode = rejected.ReasonCode
+		if rejected.ReasonString != "" {
+			reasonString = rejected.ReasonString
+		}
 	}
 	switch p.QoS {
 	case subscription.QoS0:
@@ -409,7 +429,7 @@ func (i *InnerHandler) denyPublish(p *packets.Publish) {
 			policy = brokerCfg.ACL.QoS0RejectPolicy
 		}
 		if policy == "disconnect" {
-			_ = i.client.write(&clientcap.WritePacket{Packet: newServerDisconnect(packets.DisconnectNotAuthorized, "publish not authorized")})
+			_ = i.client.write(&clientcap.WritePacket{Packet: newServerDisconnect(reasonCode, reasonString)})
 			_ = i.client.close()
 		}
 		// drop: 静默丢弃，不影响其它进行中的报文。
@@ -417,16 +437,16 @@ func (i *InnerHandler) denyPublish(p *packets.Publish) {
 		cp := packets.NewControlPacket(packets.PUBACK)
 		cp.Content = &packets.Puback{
 			PacketID:   p.PacketID,
-			ReasonCode: packets.PubackNotAuthorized,
-			Properties: &packets.PubackProperties{ReasonString: "publish not authorized"},
+			ReasonCode: reasonCode,
+			Properties: &packets.PubackProperties{ReasonString: reasonString},
 		}
 		_ = i.client.write(&clientcap.WritePacket{Packet: cp})
 	case subscription.QoS2:
 		cp := packets.NewControlPacket(packets.PUBREC)
 		cp.Content = &packets.Pubrec{
 			PacketID:   p.PacketID,
-			ReasonCode: packets.PubrecNotAuthorized,
-			Properties: &packets.PubrecProperties{ReasonString: "publish not authorized"},
+			ReasonCode: reasonCode,
+			Properties: &packets.PubrecProperties{ReasonString: reasonString},
 		}
 		_ = i.client.write(&clientcap.WritePacket{Packet: cp})
 	}

@@ -8,6 +8,26 @@ import (
 	packets "github.com/BAN1ce/skyTree/pkg/mqtt5"
 )
 
+// DoClientOnline invokes generic client lifecycle observers in registration order.
+func (p *Plugins) DoClientOnline(clientID string) {
+	if p == nil {
+		return
+	}
+	for _, hook := range p.OnClientOnline {
+		hook(clientID)
+	}
+}
+
+// DoClientOffline invokes generic client lifecycle observers in registration order.
+func (p *Plugins) DoClientOffline(clientID string) {
+	if p == nil {
+		return
+	}
+	for _, hook := range p.OnClientOffline {
+		hook(clientID)
+	}
+}
+
 func (p *Plugins) DoReceivedConnect(ctx context.Context, clientID string, connect *packets.Connect) error {
 	if p.OnReceivedConnect == nil {
 		return nil

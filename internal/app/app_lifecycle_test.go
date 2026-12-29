@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/BAN1ce/skyTree/config"
 	"github.com/BAN1ce/skyTree/internal/app/bootstrap"
 	"github.com/BAN1ce/skyTree/internal/app/lifecycle"
 	"github.com/BAN1ce/skyTree/logger"
@@ -17,7 +18,7 @@ import (
 type testComponent struct {
 	name    string
 	startFn func(ctx context.Context) error
-	closeFn func() error
+	closeFn func(context.Context) error
 }
 
 // Start 执行测试注入的启动逻辑。
@@ -31,9 +32,9 @@ func (c testComponent) Name() string {
 }
 
 // Close 执行测试注入的关闭逻辑。
-func (c testComponent) Close() error {
+func (c testComponent) Close(ctx context.Context) error {
 	if c.closeFn != nil {
-		return c.closeFn()
+		return c.closeFn(ctx)
 	}
 	return nil
 }
@@ -52,8 +53,9 @@ func ensureTestLogger() {
 func newLifecycleTestApp(components []lifecycle.ManagedComponent) *App {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &App{
-		ctx:    ctx,
-		cancel: cancel,
+		ctx:         ctx,
+		cancel:      cancel,
+		shutdownCfg: config.DefaultShutdownConfig(),
 		runtime: &bootstrap.AppRuntime{
 			Runner: lifecycle.NewRunner(ctx, components),
 		},
@@ -91,10 +93,10 @@ func TestAppCloseIsIdempotent(t *testing.T) {
 	ensureTestLogger()
 
 	app := newLifecycleTestApp(nil)
-	if err := app.Close(); err != nil {
+	if err := app.Close(context.Background()); err != nil {
 		t.Fatalf("first close failed: %v", err)
 	}
-	if err := app.Close(); err != nil {
+	if err := app.Close(context.Background()); err != nil {
 		t.Fatalf("second close failed: %v", err)
 	}
 }
@@ -104,7 +106,7 @@ func TestAppStartAfterCloseReturnsError(t *testing.T) {
 	ensureTestLogger()
 
 	app := newLifecycleTestApp(nil)
-	if err := app.Close(); err != nil {
+	if err := app.Close(context.Background()); err != nil {
 		t.Fatalf("close failed: %v", err)
 	}
 
@@ -122,7 +124,7 @@ func TestAppRunErrorsIsClosedAfterClose(t *testing.T) {
 	ensureTestLogger()
 
 	app := newLifecycleTestApp(nil)
-	if err := app.Close(); err != nil {
+	if err := app.Close(context.Background()); err != nil {
 		t.Fatalf("close failed: %v", err)
 	}
 
@@ -133,5 +135,45 @@ func TestAppRunErrorsIsClosedAfterClose(t *testing.T) {
 		}
 	default:
 		t.Fatal("expected run error channel to be closed")
+	}
+}
+
+// TestAppCloseDoesNotCancelContextBeforeComponentsClose 验证离线 session 刷新
+// 发生在 App.ctx 取消之前。
+func TestAppCloseDoesNotCancelContextBeforeComponentsClose(t *testing.T) {
+	ensureTestLogger()
+
+	var startCtx context.Context
+	app := newLifecycleTestApp([]lifecycle.ManagedComponent{
+		{
+			Component: testComponent{
+				name: "broker-like",
+				startFn: func(ctx context.Context) error {
+					startCtx = ctx
+					return nil
+				},
+				closeFn: func(context.Context) error {
+					if startCtx == nil {
+						t.Fatal("component started with nil context")
+					}
+					if err := startCtx.Err(); err != nil {
+						t.Fatalf("app context was already cancelled during Close: %v", err)
+					}
+					return nil
+				},
+			},
+			Critical:  true,
+			StartMode: lifecycle.StartModeOneShot,
+		},
+	})
+
+	if err := app.Start(); err != nil {
+		t.Fatalf("start failed: %v", err)
+	}
+	if err := app.Close(context.Background()); err != nil {
+		t.Fatalf("close failed: %v", err)
+	}
+	if startCtx.Err() == nil {
+		t.Fatal("expected app context to be cancelled after Close returned")
 	}
 }

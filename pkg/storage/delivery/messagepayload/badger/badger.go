@@ -27,7 +27,11 @@ func NewMessagePayloadStore(basePath string, nodeID uint64, ttl time.Duration) (
 	if err := fsutil.CreateDir(path); err != nil {
 		return nil, err
 	}
-	opt := badgerdb.DefaultOptions(path)
+	// 本地 payload 每笔事务只写一条记录，正文由 value log 保存。
+	// 缩小独立 memtable，为队列和会话留出堆空间。
+	opt := badgerdb.DefaultOptions(path).WithMaxTableSize(8 << 20)
+	// 与本地 delivery metadata 一样，payload Badger store 只服务单节点模式；
+	// 异步刷盘意味着异常掉电时可能丢最近写入。
 	opt.SyncWrites = false
 	db, err := badgerdb.Open(opt)
 	if err != nil {

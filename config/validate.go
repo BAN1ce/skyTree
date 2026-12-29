@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -100,7 +101,13 @@ func Validate(cfg AppConfig) error {
 // ValidateForProfile validates the complete startup configuration and applies
 // optional policy checks for specific release profiles such as beta.
 func ValidateForProfile(cfg AppConfig, profile ValidationProfile) error {
+	if err := validateOpenAPIConfig(cfg.OpenAPI); err != nil {
+		return err
+	}
 	if err := validateTLSConfig(cfg); err != nil {
+		return err
+	}
+	if err := validateBrokerConnectionProtection(cfg.Broker); err != nil {
 		return err
 	}
 	if err := validateConsoleConfig(cfg.Console); err != nil {
@@ -115,6 +122,15 @@ func ValidateForProfile(cfg AppConfig, profile ValidationProfile) error {
 	if err := validateMessageRetryConfig(cfg.Broker.MessageRetry); err != nil {
 		return err
 	}
+	if err := ShutdownWithDefaults(cfg.Server.Shutdown).Validate(); err != nil {
+		return err
+	}
+	if err := validateAuthPlugin(cfg.Plugins.Auth); err != nil {
+		return err
+	}
+	if err := validateSysTopicPlugin(cfg.Plugins.SysTopic); err != nil {
+		return err
+	}
 
 	if _, err := cfg.ResolveClientDeliverySpec(); err != nil {
 		return err
@@ -123,6 +139,32 @@ func ValidateForProfile(cfg AppConfig, profile ValidationProfile) error {
 		return err
 	}
 
+	return nil
+}
+
+func validateOpenAPIConfig(cfg OpenAPI) error {
+	if !cfg.Enabled {
+		return nil
+	}
+	if err := validateHostPort("openapi.addr", cfg.Addr); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateSysTopicPlugin(cfg SysTopicPlugin) error {
+	if !cfg.Enabled {
+		return nil
+	}
+	if cfg.QoS > 2 {
+		return fmt.Errorf("plugins.sys_topic.qos must be 0, 1 or 2, got %d", cfg.QoS)
+	}
+	if cfg.QueueSize < 0 {
+		return fmt.Errorf("plugins.sys_topic.queue_size must be >= 0, got %d", cfg.QueueSize)
+	}
+	if cfg.PublishTimeoutMS < 0 {
+		return fmt.Errorf("plugins.sys_topic.publish_timeout_ms must be >= 0, got %d", cfg.PublishTimeoutMS)
+	}
 	return nil
 }
 
@@ -217,6 +259,16 @@ func validateMessageRetryConfig(cfg MessageRetry) error {
 	return nil
 }
 
+func validateBrokerConnectionProtection(cfg Broker) error {
+	if cfg.ConnectionEstablishmentTimeout <= 0 {
+		return fmt.Errorf("broker.connection_establishment_timeout must be positive")
+	}
+	if cfg.MaxConnections <= 0 {
+		return fmt.Errorf("broker.max_connections must be positive")
+	}
+	return nil
+}
+
 func validateTLSConfig(cfg AppConfig) error {
 	needsBrokerTLS := false
 	nonEmptyListeners := 0
@@ -252,8 +304,8 @@ func validateTLSConfig(cfg AppConfig) error {
 		}
 	}
 
-	if cfg.Server.TLS.Enabled {
-		if err := validateTLSBlock("server.tls", cfg.Server.TLS, true); err != nil {
+	if cfg.OpenAPI.Enabled && cfg.OpenAPI.TLS.Enabled {
+		if err := validateTLSBlock("openapi.tls", cfg.OpenAPI.TLS, true); err != nil {
 			return err
 		}
 	}
@@ -346,6 +398,9 @@ func validateProfilePolicy(cfg AppConfig, profile ValidationProfile) error {
 		if cfg.Cluster.Enable && cfg.Cluster.GRPC.AllowInsecure {
 			return fmt.Errorf("cluster.grpc.allow_insecure must be false for beta profile")
 		}
+		if cfg.OpenAPI.Observability.PprofEnabled {
+			return fmt.Errorf("openapi.observability.pprof_enabled must be false for beta profile")
+		}
 		return nil
 	default:
 		return fmt.Errorf("unsupported validation profile %q", profile)
@@ -398,6 +453,89 @@ func validateHostPort(field, v string) error {
 	_ = host
 	if strings.TrimSpace(port) == "" {
 		return fmt.Errorf("%s must have a port, got %q", field, s)
+	}
+	return nil
+}
+
+func validateAuthPlugin(cfg AuthPlugin) error {
+	hasUsersFile := strings.TrimSpace(cfg.UsersFile) != ""
+	hasHTTP := strings.TrimSpace(cfg.ConnectHTTPEndpoint) != ""
+	hasGRPC := strings.TrimSpace(cfg.ConnectGRPCEndpoint) != ""
+	if cfg.Enabled {
+		if !hasUsersFile && !hasHTTP && !hasGRPC {
+			return fmt.Errorf("plugins.auth.enabled=true requires users_file, connect_http_endpoint, or connect_grpc_endpoint")
+		}
+		if cfg.ConnectTimeout <= 0 {
+			return fmt.Errorf("plugins.auth.connect_timeout must be positive")
+		}
+	}
+	if hasHTTP {
+		if err := validateHTTPSURL("plugins.auth.connect_http_endpoint", cfg.ConnectHTTPEndpoint); err != nil {
+			return err
+		}
+	}
+	if hasGRPC {
+		if !cfg.ConnectGRPCTLS.Enabled {
+			return fmt.Errorf("plugins.auth.connect_grpc_tls.enabled must be true when connect_grpc_endpoint is set")
+		}
+		if err := validateClientTLSBlock("plugins.auth.connect_grpc_tls", cfg.ConnectGRPCTLS); err != nil {
+			return err
+		}
+	}
+	return validateAuthPacketPlugin(cfg.Packet)
+}
+
+func validateAuthPacketPlugin(cfg AuthPacketConfig) error {
+	if !cfg.Enabled {
+		return nil
+	}
+	hasHTTP := strings.TrimSpace(cfg.HTTPEndpoint) != ""
+	hasGRPC := strings.TrimSpace(cfg.GRPCEndpoint) != ""
+	if !hasHTTP && !hasGRPC {
+		return fmt.Errorf("plugins.auth.packet.enabled=true requires http_endpoint or grpc_endpoint")
+	}
+	if cfg.Timeout <= 0 {
+		return fmt.Errorf("plugins.auth.packet.timeout must be positive")
+	}
+	if hasHTTP {
+		if err := validateHTTPSURL("plugins.auth.packet.http_endpoint", cfg.HTTPEndpoint); err != nil {
+			return err
+		}
+	}
+	if hasGRPC {
+		if !cfg.GRPCTLS.Enabled {
+			return fmt.Errorf("plugins.auth.packet.grpc_tls.enabled must be true when grpc_endpoint is set")
+		}
+		if err := validateClientTLSBlock("plugins.auth.packet.grpc_tls", cfg.GRPCTLS); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateHTTPSURL(field, raw string) error {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return fmt.Errorf("%s must be a valid https URL: %w", field, err)
+	}
+	if parsed.Scheme != "https" {
+		return fmt.Errorf("%s must use https", field)
+	}
+	if strings.TrimSpace(parsed.Host) == "" {
+		return fmt.Errorf("%s must include a host", field)
+	}
+	return nil
+}
+
+func validateClientTLSBlock(field string, cfg TLS) error {
+	if !cfg.Enabled {
+		return nil
+	}
+	if strings.TrimSpace(cfg.CAFile) == "" {
+		return fmt.Errorf("%s.ca_file is required when %s.enabled=true", field, field)
+	}
+	if (strings.TrimSpace(cfg.CertFile) == "") != (strings.TrimSpace(cfg.KeyFile) == "") {
+		return fmt.Errorf("%s.cert_file and %s.key_file must be configured together", field, field)
 	}
 	return nil
 }

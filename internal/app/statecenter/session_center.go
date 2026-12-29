@@ -4,11 +4,12 @@ import (
 	"context"
 	"time"
 
-	"github.com/BAN1ce/skyTree/internal/app/clusterruntime"
 	"github.com/BAN1ce/skyTree/config"
+	"github.com/BAN1ce/skyTree/internal/app/clusterruntime"
 	sc_raft "github.com/BAN1ce/skyTree/internal/broker/sessioncenter/raft"
 	sc_sm "github.com/BAN1ce/skyTree/internal/broker/sessioncenter/statemachine"
 	sc_wal "github.com/BAN1ce/skyTree/internal/broker/sessioncenter/wal"
+	sc_wrapper "github.com/BAN1ce/skyTree/internal/broker/sessioncenter/wrapper"
 	"github.com/BAN1ce/skyTree/pkg/brokerapi/session"
 	raft2 "github.com/BAN1ce/skyTree/pkg/cluster/raft"
 	"github.com/lni/dragonboat/v3/statemachine"
@@ -23,7 +24,7 @@ func BuildSessionCenter(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return buildCenter(cfg, cluster, centerModeSpec[session.Center]{
+	center, err := buildCenter(cfg, cluster, centerModeSpec[session.Center]{
 		Name:          "session",
 		LocalStateDir: "session_center",
 		LocalWALBuilder: func(
@@ -48,4 +49,8 @@ func BuildSessionCenter(
 			)
 		},
 	})
+	if err != nil {
+		return nil, err
+	}
+	return sc_wrapper.NewSessionCenterWrapper(center), nil
 }

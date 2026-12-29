@@ -3,9 +3,9 @@ package main
 import (
 	"context"
 	"os"
-	"time"
 
 	"github.com/BAN1ce/skyTree/internal/cmdruntime"
+	"github.com/BAN1ce/skyTree/internal/version"
 )
 
 // @title           SkyTree API
@@ -18,6 +18,10 @@ import (
 func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	options := cmdruntime.ParseStartupOptions()
+	if options.ShowVersion {
+		version.PrintVersionInfo()
+		os.Exit(0)
+	}
 	reporter := cmdruntime.NewBufferedStartupReporter(os.Stdout)
 	orchestrator := cmdruntime.NewStartupOrchestrator(reporter)
 	result, err := orchestrator.Start(ctx, options)
@@ -25,8 +29,10 @@ func main() {
 		cmdruntime.ExitWithError("startup failed: %v", err)
 	}
 
-	shutdown := cmdruntime.NewShutdownController(3 * time.Second)
+	shutdown := cmdruntime.NewShutdownController(result.Config.Server.Shutdown)
 	shutdown.Wait(result.App)
-	shutdown.Close(result.App, cancel)
+	if err := shutdown.Close(result.App, cancel); err != nil {
+		cmdruntime.ExitAfterShutdown(err)
+	}
 	os.Exit(0)
 }

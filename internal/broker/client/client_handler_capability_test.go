@@ -3,7 +3,6 @@ package client
 import (
 	"context"
 	"errors"
-	"io"
 	"net"
 	"strings"
 	"testing"
@@ -18,12 +17,48 @@ import (
 	clientcap "github.com/BAN1ce/skyTree/pkg/brokerapi/clientcap"
 	brokerpublish "github.com/BAN1ce/skyTree/pkg/brokerapi/publish"
 	"github.com/BAN1ce/skyTree/pkg/brokerapi/subscription"
+	"github.com/BAN1ce/skyTree/pkg/extension"
 	packets "github.com/BAN1ce/skyTree/pkg/mqtt5"
 	"github.com/BAN1ce/skyTree/pkg/mqtt5/wire"
+	"github.com/BAN1ce/skyTree/proto/proto_session"
 	proto "github.com/BAN1ce/skyTree/proto/proto_topic"
 )
 
-func TestPubackPubrecReasonCodes_RetainAndQoSNotSupported(t *testing.T) {
+type packetReadResult struct {
+	packet *packets.ControlPacket
+	err    error
+}
+
+func startPacketReader(t *testing.T, conn net.Conn) func() *packets.ControlPacket {
+	t.Helper()
+
+	resultCh := make(chan packetReadResult, 1)
+	go func() {
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		cp, err := wire.Decode(conn, wire.DecodeOptions{})
+		resultCh <- packetReadResult{packet: cp, err: err}
+	}()
+
+	return func() *packets.ControlPacket {
+		t.Helper()
+
+		select {
+		case result := <-resultCh:
+			if result.err != nil {
+				t.Fatalf("read packet error: %v", result.err)
+			}
+			if result.packet == nil {
+				t.Fatal("expected packet, got nil")
+			}
+			return result.packet
+		case <-time.After(3 * time.Second):
+			t.Fatal("timeout waiting for packet")
+			return nil
+		}
+	}
+}
+
+func TestConstantGuardPubackPubrecReasonCodes_RetainAndQoSNotSupported(t *testing.T) {
 	if packets.PubackRetainNotSupported != 0x9A {
 		t.Errorf("PubackRetainNotSupported want 0x9A, got 0x%X", packets.PubackRetainNotSupported)
 	}
@@ -221,30 +256,7 @@ func TestHandleSub_ReturnsWildcardNotSupportedWhenConfigDisablesWildcard(t *test
 	cl.ctx, cl.cancel = context.WithCancelCause(context.Background())
 	cl.connAckAccepted.Store(true)
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		cp, err := wire.Decode(c2, wire.DecodeOptions{})
-		if err != nil && err != io.EOF {
-			t.Errorf("ReadPacket: %v", err)
-			return
-		}
-		if cp == nil {
-			return
-		}
-		if cp.FixedHeader.Type != packets.DISCONNECT {
-			t.Errorf("expected DISCONNECT, got type %d", cp.FixedHeader.Type)
-			return
-		}
-		disc, ok := cp.Content.(*packets.Disconnect)
-		if !ok {
-			t.Errorf("expected *Disconnect, got %T", cp.Content)
-			return
-		}
-		if disc.ReasonCode != packets.DisconnectWildcardSubscriptionsNotSupported {
-			t.Errorf("expected reason 0xA2 (Wildcard not supported), got 0x%X", disc.ReasonCode)
-		}
-	}()
+	readPacket := startPacketReader(t, c2)
 
 	handler := NewClientHandler(cl)
 	subscribe := &packets.Subscribe{
@@ -257,8 +269,17 @@ func TestHandleSub_ReturnsWildcardNotSupportedWhenConfigDisablesWildcard(t *test
 		t.Fatalf("expected protocol error, got %v", err)
 	}
 
-	c2.Close()
-	<-done
+	cp := readPacket()
+	if cp.FixedHeader.Type != packets.DISCONNECT {
+		t.Fatalf("expected DISCONNECT, got type %d", cp.FixedHeader.Type)
+	}
+	disc, ok := cp.Content.(*packets.Disconnect)
+	if !ok {
+		t.Fatalf("expected *Disconnect, got %T", cp.Content)
+	}
+	if disc.ReasonCode != packets.DisconnectWildcardSubscriptionsNotSupported {
+		t.Fatalf("expected reason 0xA2 (Wildcard not supported), got 0x%X", disc.ReasonCode)
+	}
 }
 
 func TestHandleSub_ReturnsSharedNotSupportedWhenConfigDisablesShared(t *testing.T) {
@@ -277,25 +298,7 @@ func TestHandleSub_ReturnsSharedNotSupportedWhenConfigDisablesShared(t *testing.
 	cl.ctx, cl.cancel = context.WithCancelCause(context.Background())
 	cl.connAckAccepted.Store(true)
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		cp, err := wire.Decode(c2, wire.DecodeOptions{})
-		if err != nil && err != io.EOF {
-			t.Errorf("ReadPacket: %v", err)
-			return
-		}
-		if cp == nil {
-			return
-		}
-		disc, ok := cp.Content.(*packets.Disconnect)
-		if !ok {
-			return
-		}
-		if disc.ReasonCode != packets.DisconnectSharedSubscriptionNotSupported {
-			t.Errorf("expected reason 0x9E (Shared not supported), got 0x%X", disc.ReasonCode)
-		}
-	}()
+	readPacket := startPacketReader(t, c2)
 
 	handler := NewClientHandler(cl)
 	subID := 1
@@ -312,8 +315,17 @@ func TestHandleSub_ReturnsSharedNotSupportedWhenConfigDisablesShared(t *testing.
 		t.Fatalf("expected protocol error, got %v", err)
 	}
 
-	c2.Close()
-	<-done
+	cp := readPacket()
+	if cp.FixedHeader.Type != packets.DISCONNECT {
+		t.Fatalf("expected DISCONNECT, got type %d", cp.FixedHeader.Type)
+	}
+	disc, ok := cp.Content.(*packets.Disconnect)
+	if !ok {
+		t.Fatalf("expected *Disconnect, got %T", cp.Content)
+	}
+	if disc.ReasonCode != packets.DisconnectSharedSubscriptionNotSupported {
+		t.Fatalf("expected reason 0x9E (Shared not supported), got 0x%X", disc.ReasonCode)
+	}
 }
 
 func TestHandleSub_ReturnsSharedNotSupportedWhenRuntimeManagerMissing(t *testing.T) {
@@ -338,24 +350,7 @@ func TestHandleSub_ReturnsSharedNotSupportedWhenRuntimeManagerMissing(t *testing
 	cl.ctx, cl.cancel = context.WithCancelCause(context.Background())
 	cl.connAckAccepted.Store(true)
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
-		cp, err := wire.Decode(c2, wire.DecodeOptions{})
-		if err != nil {
-			t.Errorf("ReadPacket: %v", err)
-			return
-		}
-		disc, ok := cp.Content.(*packets.Disconnect)
-		if !ok {
-			t.Errorf("expected *Disconnect, got %T", cp.Content)
-			return
-		}
-		if disc.ReasonCode != packets.DisconnectSharedSubscriptionNotSupported {
-			t.Errorf("expected shared subscription not supported, got 0x%X", disc.ReasonCode)
-		}
-	}()
+	readPacket := startPacketReader(t, c2)
 
 	handler := NewClientHandler(cl)
 	subscribe := &packets.Subscribe{
@@ -367,14 +362,145 @@ func TestHandleSub_ReturnsSharedNotSupportedWhenRuntimeManagerMissing(t *testing
 	if err := handler.handleSub(cl.ctx, subscribe); !errors.Is(err, ErrProtocolError) {
 		t.Fatalf("expected protocol error, got %v", err)
 	}
-	<-done
+	cp := readPacket()
+	if cp.FixedHeader.Type != packets.DISCONNECT {
+		t.Fatalf("expected DISCONNECT, got type %d", cp.FixedHeader.Type)
+	}
+	disc, ok := cp.Content.(*packets.Disconnect)
+	if !ok {
+		t.Fatalf("expected *Disconnect, got %T", cp.Content)
+	}
+	if disc.ReasonCode != packets.DisconnectSharedSubscriptionNotSupported {
+		t.Fatalf("expected shared subscription not supported, got 0x%X", disc.ReasonCode)
+	}
 
-	subs, err := center.GetClientSubscriptions(context.Background(), &proto.GetClientSubscriptionsRequest{ClientID: cl.ID})
+	subs, err := center.GetClientSubscriptions(context.Background(), &proto.GetClientSubscriptionsRequest{ClientID: cl.ID, StateEpoch: 1})
 	if err != nil {
 		t.Fatalf("GetClientSubscriptions: %v", err)
 	}
 	if got := subs.GetTopics()["$share/group/topic"]; got != nil {
 		t.Fatalf("shared subscription should not be persisted when runtime manager is missing, got %+v", got)
+	}
+}
+
+func TestHandleSub_RejectsSysTopicWhenACLDisabled(t *testing.T) {
+	if err := func() error { _, err := config.Load("../../../etc/config.yaml"); return err }(); err != nil {
+		t.Fatalf("config init: %v", err)
+	}
+	cfg := mustLoadConfigForTest(t)
+	cfg.Broker.ConnectAckProperty.WildcardSubscriptionAvailable = true
+	logger.LoadForTest()
+
+	center := submemory.NewMemorySubCenter()
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	cl := NewClient(c1, WithConfig(clientConfigForTest(cfg.Broker)), WithSubCenter(center))
+	cl.ID = "sys-sub-no-acl"
+	cl.ctx, cl.cancel = context.WithCancelCause(context.Background())
+
+	readPacket := startPacketReader(t, c2)
+
+	subscribe := &packets.Subscribe{
+		PacketID: 10,
+		Subscriptions: []packets.SubOptions{
+			{Topic: "$SYS/#", QoS: 1},
+		},
+	}
+	if err := NewClientHandler(cl).handleSub(cl.ctx, subscribe); err != nil {
+		t.Fatalf("handleSub should reject with SUBACK instead of returning error: %v", err)
+	}
+
+	cp := readPacket()
+	if cp.FixedHeader.Type != packets.SUBACK {
+		t.Fatalf("expected SUBACK, got type %d", cp.FixedHeader.Type)
+	}
+	suback, ok := cp.Content.(*packets.Suback)
+	if !ok {
+		t.Fatalf("expected *Suback, got %T", cp.Content)
+	}
+	if len(suback.Reasons) != 1 || suback.Reasons[0] != packets.SubackNotauthorized {
+		t.Fatalf("expected Not Authorized, got %+v", suback.Reasons)
+	}
+
+	subs, err := center.GetClientSubscriptions(context.Background(), &proto.GetClientSubscriptionsRequest{ClientID: cl.ID})
+	if err != nil {
+		t.Fatalf("GetClientSubscriptions: %v", err)
+	}
+	if len(subs.GetTopics()) != 0 {
+		t.Fatalf("$SYS subscription should not be persisted without ACL, got %+v", subs.GetTopics())
+	}
+}
+
+func TestHandleSub_DelegatesSysTopicToACLWhenACLEnabled(t *testing.T) {
+	if err := func() error { _, err := config.Load("../../../etc/config.yaml"); return err }(); err != nil {
+		t.Fatalf("config init: %v", err)
+	}
+	cfg := mustLoadConfigForTest(t)
+	cfg.Broker.ConnectAckProperty.WildcardSubscriptionAvailable = true
+	logger.LoadForTest()
+
+	center := submemory.NewMemorySubCenter()
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	clientCfg := clientConfigForTest(cfg.Broker)
+	clientCfg.ReservedTopics.AllowSysSubscriptions = true
+	aclCalled := false
+	aclPlugin := WithPlugin(&brokerplugin.Plugins{
+		PacketPlugin: brokerplugin.PacketPlugin{
+			OnSubscribe: []brokerplugin.OnSubscribe{
+				func(_ context.Context, _ string, subscribe *packets.Subscribe) error {
+					aclCalled = true
+					if len(subscribe.Subscriptions) != 1 || subscribe.Subscriptions[0].Topic != "$SYS/#" {
+						t.Fatalf("unexpected subscribe passed to ACL: %+v", subscribe.Subscriptions)
+					}
+					return nil
+				},
+			},
+		},
+	})
+
+	cl := NewClient(c1,
+		WithConfig(clientCfg),
+		WithSubCenter(center),
+		WithStateRouter(&testStateRouter{
+			subscribe: func(context.Context, staterouter.SubscribeRequest) (*staterouter.SubscribeResponse, error) {
+				return &staterouter.SubscribeResponse{GrantedQoS: []int32{1}}, nil
+			},
+		}),
+		aclPlugin,
+	)
+	cl.ID = "sys-sub-with-acl"
+	cl.ctx, cl.cancel = context.WithCancelCause(context.Background())
+
+	readPacket := startPacketReader(t, c2)
+
+	subscribe := &packets.Subscribe{
+		PacketID: 11,
+		Subscriptions: []packets.SubOptions{
+			{Topic: "$SYS/#", QoS: 1},
+		},
+	}
+	if err := NewClientHandler(cl).handleSub(cl.ctx, subscribe); err != nil {
+		t.Fatalf("handleSub: %v", err)
+	}
+	if !aclCalled {
+		t.Fatal("expected ACL plugin to be called")
+	}
+
+	cp := readPacket()
+	if cp.FixedHeader.Type != packets.SUBACK {
+		t.Fatalf("expected SUBACK, got type %d", cp.FixedHeader.Type)
+	}
+	suback, ok := cp.Content.(*packets.Suback)
+	if !ok {
+		t.Fatalf("expected *Suback, got %T", cp.Content)
+	}
+	if len(suback.Reasons) != 1 || suback.Reasons[0] != 1 {
+		t.Fatalf("expected granted QoS 1, got %+v", suback.Reasons)
 	}
 }
 
@@ -393,24 +519,7 @@ func TestHandleSub_ReturnsTopicFilterInvalidForMalformedSharedSubscription(t *te
 	cl.ID = "cap-test"
 	cl.ctx, cl.cancel = context.WithCancelCause(context.Background())
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
-		cp, err := wire.Decode(c2, wire.DecodeOptions{})
-		if err != nil {
-			t.Errorf("ReadPacket: %v", err)
-			return
-		}
-		suback, ok := cp.Content.(*packets.Suback)
-		if !ok {
-			t.Errorf("expected *Suback, got %T", cp.Content)
-			return
-		}
-		if len(suback.Reasons) != 1 || suback.Reasons[0] != packets.SubackTopicFilterinvalid {
-			t.Errorf("expected topic filter invalid, got %+v", suback.Reasons)
-		}
-	}()
+	readPacket := startPacketReader(t, c2)
 
 	handler := NewClientHandler(cl)
 	subscribe := &packets.Subscribe{
@@ -422,7 +531,17 @@ func TestHandleSub_ReturnsTopicFilterInvalidForMalformedSharedSubscription(t *te
 	if err := handler.handleSub(cl.ctx, subscribe); err != nil {
 		t.Fatalf("handleSub should write SUBACK instead of returning error: %v", err)
 	}
-	<-done
+	cp := readPacket()
+	if cp.FixedHeader.Type != packets.SUBACK {
+		t.Fatalf("expected SUBACK, got type %d", cp.FixedHeader.Type)
+	}
+	suback, ok := cp.Content.(*packets.Suback)
+	if !ok {
+		t.Fatalf("expected *Suback, got %T", cp.Content)
+	}
+	if len(suback.Reasons) != 1 || suback.Reasons[0] != packets.SubackTopicFilterinvalid {
+		t.Fatalf("expected topic filter invalid, got %+v", suback.Reasons)
+	}
 
 	subs, err := center.GetClientSubscriptions(context.Background(), &proto.GetClientSubscriptionsRequest{ClientID: cl.ID})
 	if err != nil {
@@ -448,24 +567,7 @@ func TestHandleSub_ReturnsTopicFilterInvalidForSharedGroupWildcard(t *testing.T)
 	cl.ID = "cap-test-share-group-wildcard"
 	cl.ctx, cl.cancel = context.WithCancelCause(context.Background())
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
-		cp, err := wire.Decode(c2, wire.DecodeOptions{})
-		if err != nil {
-			t.Errorf("ReadPacket: %v", err)
-			return
-		}
-		suback, ok := cp.Content.(*packets.Suback)
-		if !ok {
-			t.Errorf("expected *Suback, got %T", cp.Content)
-			return
-		}
-		if len(suback.Reasons) != 1 || suback.Reasons[0] != packets.SubackTopicFilterinvalid {
-			t.Errorf("expected topic filter invalid, got %+v", suback.Reasons)
-		}
-	}()
+	readPacket := startPacketReader(t, c2)
 
 	subscribe := &packets.Subscribe{
 		PacketID: 2,
@@ -476,7 +578,17 @@ func TestHandleSub_ReturnsTopicFilterInvalidForSharedGroupWildcard(t *testing.T)
 	if err := NewClientHandler(cl).handleSub(cl.ctx, subscribe); err != nil {
 		t.Fatalf("handleSub should write SUBACK instead of returning error: %v", err)
 	}
-	<-done
+	cp := readPacket()
+	if cp.FixedHeader.Type != packets.SUBACK {
+		t.Fatalf("expected SUBACK, got type %d", cp.FixedHeader.Type)
+	}
+	suback, ok := cp.Content.(*packets.Suback)
+	if !ok {
+		t.Fatalf("expected *Suback, got %T", cp.Content)
+	}
+	if len(suback.Reasons) != 1 || suback.Reasons[0] != packets.SubackTopicFilterinvalid {
+		t.Fatalf("expected topic filter invalid, got %+v", suback.Reasons)
+	}
 
 	subs, err := center.GetClientSubscriptions(context.Background(), &proto.GetClientSubscriptionsRequest{ClientID: cl.ID})
 	if err != nil {
@@ -566,25 +678,7 @@ func TestHandleSub_ReturnsSubscriptionIdentifierNotSupportedWhenConfigDisablesIt
 	cl.ctx, cl.cancel = context.WithCancelCause(context.Background())
 	cl.connAckAccepted.Store(true)
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		cp, err := wire.Decode(c2, wire.DecodeOptions{})
-		if err != nil && err != io.EOF {
-			t.Errorf("ReadPacket: %v", err)
-			return
-		}
-		if cp == nil {
-			return
-		}
-		disc, ok := cp.Content.(*packets.Disconnect)
-		if !ok {
-			return
-		}
-		if disc.ReasonCode != packets.DisconnectSubscriptionIdentifiersNotSupported {
-			t.Errorf("expected reason 0xA1 (Subscription Identifier not supported), got 0x%X", disc.ReasonCode)
-		}
-	}()
+	readPacket := startPacketReader(t, c2)
 
 	handler := NewClientHandler(cl)
 	subID := 1
@@ -601,8 +695,17 @@ func TestHandleSub_ReturnsSubscriptionIdentifierNotSupportedWhenConfigDisablesIt
 		t.Fatalf("expected protocol error, got %v", err)
 	}
 
-	c2.Close()
-	<-done
+	cp := readPacket()
+	if cp.FixedHeader.Type != packets.DISCONNECT {
+		t.Fatalf("expected DISCONNECT, got type %d", cp.FixedHeader.Type)
+	}
+	disc, ok := cp.Content.(*packets.Disconnect)
+	if !ok {
+		t.Fatalf("expected *Disconnect, got %T", cp.Content)
+	}
+	if disc.ReasonCode != packets.DisconnectSubscriptionIdentifiersNotSupported {
+		t.Fatalf("expected reason 0xA1 (Subscription Identifier not supported), got 0x%X", disc.ReasonCode)
+	}
 }
 
 func TestHandleSub_ReturnsTopicFilterInvalidForMalformedFilter(t *testing.T) {
@@ -619,28 +722,7 @@ func TestHandleSub_ReturnsTopicFilterInvalidForMalformedFilter(t *testing.T) {
 	cl.ID = "cap-test"
 	cl.ctx, cl.cancel = context.WithCancelCause(context.Background())
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
-		cp, err := wire.Decode(c2, wire.DecodeOptions{})
-		if err != nil {
-			t.Errorf("ReadPacket: %v", err)
-			return
-		}
-		suback, ok := cp.Content.(*packets.Suback)
-		if !ok {
-			t.Errorf("expected *Suback, got %T", cp.Content)
-			return
-		}
-		if len(suback.Reasons) != 1 {
-			t.Errorf("expected 1 reason, got %d", len(suback.Reasons))
-			return
-		}
-		if suback.Reasons[0] != packets.SubackTopicFilterinvalid {
-			t.Errorf("expected topic filter invalid, got 0x%X", suback.Reasons[0])
-		}
-	}()
+	readPacket := startPacketReader(t, c2)
 
 	handler := NewClientHandler(cl)
 	subscribe := &packets.Subscribe{
@@ -653,7 +735,20 @@ func TestHandleSub_ReturnsTopicFilterInvalidForMalformedFilter(t *testing.T) {
 		t.Fatalf("handleSub should write SUBACK instead of returning error: %v", err)
 	}
 
-	<-done
+	cp := readPacket()
+	if cp.FixedHeader.Type != packets.SUBACK {
+		t.Fatalf("expected SUBACK, got type %d", cp.FixedHeader.Type)
+	}
+	suback, ok := cp.Content.(*packets.Suback)
+	if !ok {
+		t.Fatalf("expected *Suback, got %T", cp.Content)
+	}
+	if len(suback.Reasons) != 1 {
+		t.Fatalf("expected 1 reason, got %d", len(suback.Reasons))
+	}
+	if suback.Reasons[0] != packets.SubackTopicFilterinvalid {
+		t.Fatalf("expected topic filter invalid, got 0x%X", suback.Reasons[0])
+	}
 }
 
 func TestHandleUnsub_ReturnsTopicFilterInvalidForMalformedFilter(t *testing.T) {
@@ -663,8 +758,20 @@ func TestHandleUnsub_ReturnsTopicFilterInvalidForMalformedFilter(t *testing.T) {
 	logger.LoadForTest()
 
 	center := submemory.NewMemorySubCenter()
+	if _, err := center.ApplyClientStateTransition(context.Background(), &proto.ApplyClientStateTransitionRequest{
+		Transition: &proto_session.ClientStateTransition{
+			TransitionID:      "activate-cap-test-unsub",
+			ClientID:          "cap-test",
+			ToEpoch:           1,
+			OwnerToken:        "owner-token",
+			Kind:              proto_session.ClientStateTransitionKind_CLIENT_STATE_TRANSITION_ACTIVATE,
+			CreatedAtUnixNano: time.Now().UnixNano(),
+		},
+	}); err != nil {
+		t.Fatalf("ApplyClientStateTransition: %v", err)
+	}
 	if _, err := center.CreateSub(context.Background(), &proto.SubRequest{
-		ClientID: "cap-test",
+		ClientID: "cap-test", OwnerToken: "owner-token", StateEpoch: 1,
 		Topics: []*proto.SubOption{
 			{Topic: "valid/topic", QoS: 1},
 		},
@@ -678,33 +785,11 @@ func TestHandleUnsub_ReturnsTopicFilterInvalidForMalformedFilter(t *testing.T) {
 
 	cl := NewClient(c1, WithSubCenter(center))
 	cl.ID = "cap-test"
+	cl.ownerToken = "owner-token"
+	cl.setStateEpoch(1)
 	cl.ctx, cl.cancel = context.WithCancelCause(context.Background())
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
-		cp, err := wire.Decode(c2, wire.DecodeOptions{})
-		if err != nil {
-			t.Errorf("ReadPacket: %v", err)
-			return
-		}
-		unsuback, ok := cp.Content.(*packets.Unsuback)
-		if !ok {
-			t.Errorf("expected *Unsuback, got %T", cp.Content)
-			return
-		}
-		if len(unsuback.Reasons) != 2 {
-			t.Errorf("expected 2 reasons, got %d", len(unsuback.Reasons))
-			return
-		}
-		if unsuback.Reasons[0] != packets.UnsubackTopicFilterInvalid {
-			t.Errorf("expected malformed filter reason 0x8F, got 0x%X", unsuback.Reasons[0])
-		}
-		if unsuback.Reasons[1] != packets.UnsubackSuccess {
-			t.Errorf("expected valid unsubscribe success, got 0x%X", unsuback.Reasons[1])
-		}
-	}()
+	readPacket := startPacketReader(t, c2)
 
 	handler := NewClientHandler(cl)
 	if err := handler.handleUnsub(cl.ctx, &packets.Unsubscribe{
@@ -714,7 +799,23 @@ func TestHandleUnsub_ReturnsTopicFilterInvalidForMalformedFilter(t *testing.T) {
 		t.Fatalf("handleUnsub should write UNSUBACK instead of returning error: %v", err)
 	}
 
-	<-done
+	cp := readPacket()
+	if cp.FixedHeader.Type != packets.UNSUBACK {
+		t.Fatalf("expected UNSUBACK, got type %d", cp.FixedHeader.Type)
+	}
+	unsuback, ok := cp.Content.(*packets.Unsuback)
+	if !ok {
+		t.Fatalf("expected *Unsuback, got %T", cp.Content)
+	}
+	if len(unsuback.Reasons) != 2 {
+		t.Fatalf("expected 2 reasons, got %d", len(unsuback.Reasons))
+	}
+	if unsuback.Reasons[0] != packets.UnsubackTopicFilterInvalid {
+		t.Fatalf("expected malformed filter reason 0x8F, got 0x%X", unsuback.Reasons[0])
+	}
+	if unsuback.Reasons[1] != packets.UnsubackSuccess {
+		t.Fatalf("expected valid unsubscribe success, got 0x%X", unsuback.Reasons[1])
+	}
 }
 
 func TestHandleUnsub_ReturnsTopicFilterInvalidForMalformedSharedFilter(t *testing.T) {
@@ -731,24 +832,7 @@ func TestHandleUnsub_ReturnsTopicFilterInvalidForMalformedSharedFilter(t *testin
 	cl.ID = "cap-test"
 	cl.ctx, cl.cancel = context.WithCancelCause(context.Background())
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
-		cp, err := wire.Decode(c2, wire.DecodeOptions{})
-		if err != nil {
-			t.Errorf("ReadPacket: %v", err)
-			return
-		}
-		unsuback, ok := cp.Content.(*packets.Unsuback)
-		if !ok {
-			t.Errorf("expected *Unsuback, got %T", cp.Content)
-			return
-		}
-		if len(unsuback.Reasons) != 1 || unsuback.Reasons[0] != packets.UnsubackTopicFilterInvalid {
-			t.Errorf("expected shared topic filter invalid, got %+v", unsuback.Reasons)
-		}
-	}()
+	readPacket := startPacketReader(t, c2)
 
 	handler := NewClientHandler(cl)
 	if err := handler.handleUnsub(cl.ctx, &packets.Unsubscribe{
@@ -758,7 +842,17 @@ func TestHandleUnsub_ReturnsTopicFilterInvalidForMalformedSharedFilter(t *testin
 		t.Fatalf("handleUnsub should write UNSUBACK instead of returning error: %v", err)
 	}
 
-	<-done
+	cp := readPacket()
+	if cp.FixedHeader.Type != packets.UNSUBACK {
+		t.Fatalf("expected UNSUBACK, got type %d", cp.FixedHeader.Type)
+	}
+	unsuback, ok := cp.Content.(*packets.Unsuback)
+	if !ok {
+		t.Fatalf("expected *Unsuback, got %T", cp.Content)
+	}
+	if len(unsuback.Reasons) != 1 || unsuback.Reasons[0] != packets.UnsubackTopicFilterInvalid {
+		t.Fatalf("expected shared topic filter invalid, got %+v", unsuback.Reasons)
+	}
 }
 
 func TestHandleSub_PersistsGrantedQoSCappedByMaximumQoS(t *testing.T) {
@@ -774,6 +868,18 @@ func TestHandleSub_PersistsGrantedQoSCappedByMaximumQoS(t *testing.T) {
 	logger.LoadForTest()
 
 	center := submemory.NewMemorySubCenter()
+	if _, err := center.ApplyClientStateTransition(context.Background(), &proto.ApplyClientStateTransitionRequest{
+		Transition: &proto_session.ClientStateTransition{
+			TransitionID:      "activate-cap-test-sub",
+			ClientID:          "cap-test",
+			ToEpoch:           1,
+			OwnerToken:        "owner-token",
+			Kind:              proto_session.ClientStateTransitionKind_CLIENT_STATE_TRANSITION_ACTIVATE,
+			CreatedAtUnixNano: time.Now().UnixNano(),
+		},
+	}); err != nil {
+		t.Fatalf("ApplyClientStateTransition: %v", err)
+	}
 	c1, c2 := net.Pipe()
 	defer c1.Close()
 	defer c2.Close()
@@ -791,7 +897,7 @@ func TestHandleSub_PersistsGrantedQoSCappedByMaximumQoS(t *testing.T) {
 						subscribePacket.Subscriptions[idx].QoS = byte(req.MaxQoS)
 					}
 				}
-				rsp, err := center.CreateSub(ctx, subscription.NewProtoSubRequest(&subscribePacket, req.ClientID, req.OwnerToken))
+				rsp, err := center.CreateSub(ctx, subscription.NewProtoSubRequest(&subscribePacket, req.ClientID, req.OwnerToken, req.StateEpoch))
 				if err != nil {
 					return nil, err
 				}
@@ -804,26 +910,11 @@ func TestHandleSub_PersistsGrantedQoSCappedByMaximumQoS(t *testing.T) {
 		}),
 	)
 	cl.ID = "cap-test"
+	cl.ownerToken = "owner-token"
+	cl.setStateEpoch(1)
 	cl.ctx, cl.cancel = context.WithCancelCause(context.Background())
 
-	readDone := make(chan struct{})
-	go func() {
-		defer close(readDone)
-		_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
-		cp, err := wire.Decode(c2, wire.DecodeOptions{})
-		if err != nil {
-			t.Errorf("ReadPacket: %v", err)
-			return
-		}
-		suback, ok := cp.Content.(*packets.Suback)
-		if !ok {
-			t.Errorf("expected *Suback, got %T", cp.Content)
-			return
-		}
-		if len(suback.Reasons) != 1 || suback.Reasons[0] != packets.SubackGrantedQoS1 {
-			t.Errorf("expected granted QoS1, got %+v", suback.Reasons)
-		}
-	}()
+	readPacket := startPacketReader(t, c2)
 
 	handler := NewClientHandler(cl)
 	subscribe := &packets.Subscribe{
@@ -835,9 +926,19 @@ func TestHandleSub_PersistsGrantedQoSCappedByMaximumQoS(t *testing.T) {
 	if err := handler.handleSub(cl.ctx, subscribe); err != nil {
 		t.Fatalf("handleSub: %v", err)
 	}
-	<-readDone
+	cp := readPacket()
+	if cp.FixedHeader.Type != packets.SUBACK {
+		t.Fatalf("expected SUBACK, got type %d", cp.FixedHeader.Type)
+	}
+	suback, ok := cp.Content.(*packets.Suback)
+	if !ok {
+		t.Fatalf("expected *Suback, got %T", cp.Content)
+	}
+	if len(suback.Reasons) != 1 || suback.Reasons[0] != packets.SubackGrantedQoS1 {
+		t.Fatalf("expected granted QoS1, got %+v", suback.Reasons)
+	}
 
-	subs, err := center.GetClientSubscriptions(context.Background(), &proto.GetClientSubscriptionsRequest{ClientID: cl.ID})
+	subs, err := center.GetClientSubscriptions(context.Background(), &proto.GetClientSubscriptionsRequest{ClientID: cl.ID, StateEpoch: 1})
 	if err != nil {
 		t.Fatalf("GetClientSubscriptions: %v", err)
 	}
@@ -931,7 +1032,7 @@ func TestValidConnectAllowsEmptyWillPayload(t *testing.T) {
 	}
 }
 
-func TestSubackReasonCodeConstants(t *testing.T) {
+func TestConstantGuardSubackReasonCodeConstants(t *testing.T) {
 	if packets.SubackWildcardsubscriptionsnotsupported != 0xA2 {
 		t.Errorf("SubackWildcardsubscriptionsnotsupported want 0xA2, got 0x%X", packets.SubackWildcardsubscriptionsnotsupported)
 	}
@@ -962,26 +1063,6 @@ func TestPubrecReasonStrings_RetainAndQoSNotSupported(t *testing.T) {
 	pubrec.ReasonCode = packets.PubrecQoSNotSupported
 	if s := pubrec.Reason(); s == "" {
 		t.Error("expected non-empty Reason() for PubrecQoSNotSupported")
-	}
-}
-
-func TestConnectAckProperty_AsUpperLimit(t *testing.T) {
-	// Document that config fields are the upper limit; values at or below are allowed.
-	prop := config.ConnectAckProperty{
-		MaxQos:                          2,
-		RetainAvailable:                 1,
-		WildcardSubscriptionAvailable:   true,
-		SharedSubscriptionAvailable:     true,
-		SubscriptionIdentifierAvailable: true,
-	}
-	if prop.MaxQos != 2 {
-		t.Fatal("MaxQos 2 means client can use 0,1,2")
-	}
-	if prop.RetainAvailable != 1 {
-		t.Fatal("RetainAvailable 1 means retain allowed")
-	}
-	if !prop.WildcardSubscriptionAvailable {
-		t.Fatal("WildcardSubscriptionAvailable true means #/+ allowed")
 	}
 }
 
@@ -1206,6 +1287,104 @@ func TestHandlePublish_DisconnectsWhenPublishExceedsMaximumQoS(t *testing.T) {
 	}
 }
 
+func TestHandlePublishPluginQuotaExceededReturnsPuback097(t *testing.T) {
+	if err := func() error { _, err := config.Load("../../../etc/config.yaml"); return err }(); err != nil {
+		t.Fatalf("config init: %v", err)
+	}
+
+	rejectPlugin := WithPlugin(&brokerplugin.Plugins{
+		PacketPlugin: brokerplugin.PacketPlugin{
+			OnReceivedPublish: []brokerplugin.OnReceivedPublish{
+				func(context.Context, string, *packets.Publish) error {
+					return extension.RejectPublish(packets.PubackQuotaExceeded, "publish rate limit exceeded")
+				},
+			},
+		},
+	})
+
+	cp := runPublishExpectPacketWithOptions(t, &packets.Publish{
+		Topic:      "a/b",
+		QoS:        1,
+		PacketID:   42,
+		Payload:    []byte("x"),
+		Properties: &packets.PublishProperties{},
+	}, rejectPlugin)
+
+	ack, ok := cp.Content.(*packets.Puback)
+	if !ok {
+		t.Fatalf("expected PUBACK, got %T", cp.Content)
+	}
+	if ack.ReasonCode != packets.PubackQuotaExceeded {
+		t.Fatalf("PUBACK reason = 0x%02x, want 0x97 Quota Exceeded (got Not Authorized would be 0x87)", ack.ReasonCode)
+	}
+	if ack.Properties == nil || ack.Properties.ReasonString != "publish rate limit exceeded" {
+		t.Fatalf("PUBACK reason string = %#v, want publish rate limit exceeded", ack.Properties)
+	}
+}
+
+func TestHandlePublishProtocolCapabilityErrorsTakePrecedenceOverPluginRejection(t *testing.T) {
+	if err := func() error { _, err := config.Load("../../../etc/config.yaml"); return err }(); err != nil {
+		t.Fatalf("config init: %v", err)
+	}
+	cfg := mustLoadConfigForTest(t)
+	cfg.Broker.ConnectAckProperty.RetainAvailable = 0
+	cfg.Broker.ConnectAckProperty.MaxQos = 0
+
+	rejectPlugin := WithPlugin(&brokerplugin.Plugins{
+		PacketPlugin: brokerplugin.PacketPlugin{
+			OnReceivedPublish: []brokerplugin.OnReceivedPublish{
+				func(context.Context, string, *packets.Publish) error {
+					return errors.New("plugin reject")
+				},
+			},
+		},
+	})
+
+	tests := []struct {
+		name       string
+		publish    *packets.Publish
+		reasonCode byte
+	}{
+		{
+			name: "retain disabled wins",
+			publish: &packets.Publish{
+				Topic:      "a/b",
+				Retain:     true,
+				Properties: &packets.PublishProperties{},
+			},
+			reasonCode: packets.DisconnectRetainNotSupported,
+		},
+		{
+			name: "maximum qos exceeded wins",
+			publish: &packets.Publish{
+				Topic:      "a/b",
+				QoS:        1,
+				PacketID:   12,
+				Properties: &packets.PublishProperties{},
+			},
+			reasonCode: packets.DisconnectQoSNotSupported,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cp := runPublishExpectPacketWithOptions(
+				t,
+				tt.publish,
+				WithConfig(clientConfigForTest(cfg.Broker)),
+				rejectPlugin,
+			)
+			disc, ok := cp.Content.(*packets.Disconnect)
+			if !ok {
+				t.Fatalf("expected DISCONNECT, got %T", cp.Content)
+			}
+			if disc.ReasonCode != tt.reasonCode {
+				t.Fatalf("expected protocol reason 0x%X, got 0x%X", tt.reasonCode, disc.ReasonCode)
+			}
+		})
+	}
+}
+
 func TestHandlePubRelSendsPacketIdentifierNotFoundWhenStateMissing(t *testing.T) {
 	if err := func() error { _, err := config.Load("../../../etc/config.yaml"); return err }(); err != nil {
 		t.Fatalf("config init: %v", err)
@@ -1256,7 +1435,7 @@ func TestHandlePubRelSendsPacketIdentifierNotFoundWhenStateMissing(t *testing.T)
 	}
 }
 
-func TestHandlePublishClearsWireFlagsForLiveDelivery(t *testing.T) {
+func TestHandlePublishClearsDUPButPreservesRetainForRouting(t *testing.T) {
 	if err := func() error { _, err := config.Load("../../../etc/config.yaml"); return err }(); err != nil {
 		t.Fatalf("config init: %v", err)
 	}
@@ -1295,8 +1474,8 @@ func TestHandlePublishClearsWireFlagsForLiveDelivery(t *testing.T) {
 	if delivered.Duplicate {
 		t.Fatal("live delivery must not propagate inbound DUP flag")
 	}
-	if delivered.Retain {
-		t.Fatal("live delivery must not propagate inbound RETAIN flag")
+	if !delivered.Retain {
+		t.Fatal("routing must retain the original RETAIN flag until the matching subscription is known")
 	}
 }
 
@@ -1990,7 +2169,7 @@ func TestHandlePublishRetainFailureDoesNotCacheQoS1Ack(t *testing.T) {
 	}
 }
 
-func TestBuildUnsubAckReasonsConvertsNegativeAckToUnspecifiedError(t *testing.T) {
+func TestBuildUnsubAckReasonsConvertsNegativeAckToNoSubscriptionFound(t *testing.T) {
 	unsuback := &packets.Unsuback{}
 	ok, err := buildUnsubAckReasons(
 		unsuback,
@@ -2004,8 +2183,8 @@ func TestBuildUnsubAckReasonsConvertsNegativeAckToUnspecifiedError(t *testing.T)
 	if len(ok) != 0 {
 		t.Fatalf("negative ack must not be marked successful: %+v", ok)
 	}
-	if len(unsuback.Reasons) != 1 || unsuback.Reasons[0] != packets.UnsubackUnspecifiedError {
-		t.Fatalf("expected Unspecified Error reason, got %+v", unsuback.Reasons)
+	if len(unsuback.Reasons) != 1 || unsuback.Reasons[0] != packets.UnsubackNoSubscriptionFound {
+		t.Fatalf("expected No Subscription Found reason, got %+v", unsuback.Reasons)
 	}
 }
 
@@ -2075,6 +2254,129 @@ func TestHandleUnsubReturnsNotAuthorizedWhenPluginRejects(t *testing.T) {
 		t.Fatalf("read packet error: %v", err)
 	case <-time.After(3 * time.Second):
 		t.Fatal("timeout waiting for UNSUBACK")
+	}
+}
+
+func TestHandleSubProtocolErrorsTakePrecedenceOverPluginRejection(t *testing.T) {
+	if err := func() error { _, err := config.Load("../../../etc/config.yaml"); return err }(); err != nil {
+		t.Fatalf("config init: %v", err)
+	}
+	cfg := mustLoadConfigForTest(t)
+	cfg.Broker.ConnectAckProperty.WildcardSubscriptionAvailable = false
+	logger.LoadForTest()
+
+	rejectPlugin := WithPlugin(&brokerplugin.Plugins{
+		PacketPlugin: brokerplugin.PacketPlugin{
+			OnSubscribe: []brokerplugin.OnSubscribe{
+				func(context.Context, string, *packets.Subscribe) error {
+					return errors.New("plugin reject")
+				},
+			},
+		},
+	})
+
+	tests := []struct {
+		name        string
+		subscribe   *packets.Subscribe
+		wantType    byte
+		wantReason  byte
+		wantSuback  bool
+		wantHandler error
+	}{
+		{
+			name: "malformed filter wins with suback",
+			subscribe: &packets.Subscribe{
+				PacketID: 1,
+				Subscriptions: []packets.SubOptions{
+					{Topic: "a/#/b", QoS: 0},
+				},
+			},
+			wantType:   packets.SUBACK,
+			wantReason: packets.SubackTopicFilterinvalid,
+			wantSuback: true,
+		},
+		{
+			name: "wildcard unavailable wins with disconnect",
+			subscribe: &packets.Subscribe{
+				PacketID: 2,
+				Subscriptions: []packets.SubOptions{
+					{Topic: "a/#", QoS: 0},
+				},
+			},
+			wantType:    packets.DISCONNECT,
+			wantReason:  packets.DisconnectWildcardSubscriptionsNotSupported,
+			wantHandler: ErrProtocolError,
+		},
+		{
+			name: "shared no local wins with protocol error",
+			subscribe: &packets.Subscribe{
+				PacketID: 3,
+				Subscriptions: []packets.SubOptions{
+					{Topic: "$share/group/a", QoS: 0, NoLocal: true},
+				},
+			},
+			wantType:    packets.DISCONNECT,
+			wantReason:  packets.DisconnectProtocolError,
+			wantHandler: ErrProtocolError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c1, c2 := net.Pipe()
+			defer c1.Close()
+			defer c2.Close()
+
+			c := NewClient(c1, WithConfig(clientConfigForTest(cfg.Broker)), rejectPlugin)
+			c.ID = "sub-protocol-first"
+			c.ctx, c.cancel = context.WithCancelCause(context.Background())
+			c.connAckAccepted.Store(true)
+
+			readCh := make(chan *packets.ControlPacket, 1)
+			errCh := make(chan error, 1)
+			go func() {
+				_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
+				cp, err := wire.Decode(c2, wire.DecodeOptions{})
+				if err != nil {
+					errCh <- err
+					return
+				}
+				readCh <- cp
+			}()
+
+			err := NewClientHandler(c).handleSub(context.Background(), tt.subscribe)
+			if !errors.Is(err, tt.wantHandler) {
+				t.Fatalf("handleSub error = %v, want %v", err, tt.wantHandler)
+			}
+
+			select {
+			case cp := <-readCh:
+				if cp.FixedHeader.Type != tt.wantType {
+					t.Fatalf("expected packet type %d, got %d", tt.wantType, cp.FixedHeader.Type)
+				}
+				if tt.wantSuback {
+					suback, ok := cp.Content.(*packets.Suback)
+					if !ok {
+						t.Fatalf("expected SUBACK, got %T", cp.Content)
+					}
+					if len(suback.Reasons) != 1 || suback.Reasons[0] != tt.wantReason {
+						t.Fatalf("expected SUBACK reason 0x%X, got %+v", tt.wantReason, suback.Reasons)
+					}
+					return
+				}
+				disc, ok := cp.Content.(*packets.Disconnect)
+				if !ok {
+					t.Fatalf("expected DISCONNECT, got %T", cp.Content)
+				}
+				if disc.ReasonCode != tt.wantReason {
+					t.Fatalf("expected DISCONNECT reason 0x%X, got 0x%X", tt.wantReason, disc.ReasonCode)
+				}
+			case err := <-errCh:
+				t.Fatalf("read packet error: %v", err)
+			case <-time.After(3 * time.Second):
+				t.Fatal("timeout waiting for protocol response")
+			}
+		})
 	}
 }
 

@@ -6,49 +6,30 @@ import (
 	"github.com/BAN1ce/skyTree/logger"
 )
 
-var (
-	// noLimitBucket is a bucket with no limit
-	// it's used when rate limit is not needed
-	noLimitBucket chan struct{}
-)
-
-func init() {
-	noLimitBucket = make(chan struct{})
-	close(noLimitBucket)
-}
-
+// Bucket tracks occupied slots. An empty channel leaves the entire window available.
 type Bucket struct {
 	ch  chan struct{}
 	num int
 }
 
-// NewBucket create a bucket with num tokens
-// if num <= 0, bucket is unlimited
+// NewBucket creates a window of num slots. Non-positive sizes are unlimited.
 func NewBucket(num int) *Bucket {
-	var (
-		b = &Bucket{
-			num: num,
-		}
-	)
-	if num <= 0 {
-		b.ch = noLimitBucket
-		return b
-	}
-	b.ch = make(chan struct{}, num)
-	for i := 0; i < num; i++ {
-		b.ch <- struct{}{}
+	b := &Bucket{num: num}
+	if num > 0 {
+		b.ch = make(chan struct{}, num)
 	}
 	return b
 }
 
 func (b *Bucket) GetToken(ctx context.Context) {
+	if b.num <= 0 {
+		return
+	}
 	select {
 	case <-ctx.Done():
 		logger.Logger.Debug().Msg("context done")
-	case <-b.ch:
-
+	case b.ch <- struct{}{}:
 	}
-
 }
 
 func (b *Bucket) TryGetToken() bool {
@@ -59,25 +40,32 @@ func (b *Bucket) TryGetToken() bool {
 		return true
 	}
 	select {
-	case <-b.ch:
+	case b.ch <- struct{}{}:
 		return true
 	default:
 		return false
 	}
 }
 
-// PutToken put a token into bucket, this operation is not concurrent safe
+// PutToken releases one occupied slot.
 func (b *Bucket) PutToken() {
 	if b.num <= 0 {
 		return
 	}
 	select {
-	case b.ch <- struct{}{}:
+	case <-b.ch:
 	default:
-		logger.Logger.Error().Int("bucket count", len(b.ch)).Msg("put token into bucket failed, bucket is full, token will be dropped. It's abnormal, please check the code.")
+		logger.Logger.Error().Int("capacity", b.num).Msg("cannot return token without an occupied slot")
 	}
 }
 
 func (b *Bucket) RemainingToken() int {
-	return len(b.ch)
+	return cap(b.ch) - len(b.ch)
+}
+
+func (b *Bucket) Capacity() int {
+	if b == nil {
+		return 0
+	}
+	return b.num
 }

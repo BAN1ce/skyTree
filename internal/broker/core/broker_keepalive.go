@@ -4,6 +4,7 @@ import (
 	"time"
 
 	brokerclient "github.com/BAN1ce/skyTree/internal/broker/client"
+	"github.com/BAN1ce/skyTree/internal/broker/systopic"
 	"github.com/BAN1ce/skyTree/logger"
 	"github.com/BAN1ce/skyTree/pkg/metric"
 )
@@ -63,6 +64,6 @@ func (b *Broker) deleteUnAliveClient() {
 		if err := c.CloseWithDisconnectKeepWill(disc); err != nil {
 			logger.Logger.Warn().Err(err).Str("client", c.GetID()).Msg("failed to close keepalive-timeout client")
 		}
-		b.clients.manager.DeleteClient(c)
+		b.clients.manager.DeleteClientWithReason(c, systopic.ReasonKeepaliveTimeout)
 	}
 }

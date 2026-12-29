@@ -5,6 +5,10 @@ import "time"
 type Broker struct {
 	Listen []string `yaml:"listeners" env:"BROKER_LISTENERS" env-default:"tcp://localhost:1883"`
 
+	ConnectionEstablishmentTimeout time.Duration `yaml:"connection_establishment_timeout" env:"BROKER_CONNECTION_ESTABLISHMENT_TIMEOUT" env-default:"30s"`
+
+	MaxConnections int `yaml:"max_connections" env:"BROKER_MAX_CONNECTIONS" env-default:"50000"`
+
 	// TLS is used by tls:// and wss:// listeners.
 	TLS TLS `yaml:"tls"`
 
@@ -59,9 +63,9 @@ type RetainConfig struct {
 type LocalState struct {
 	// DataDir is the root directory where single-node state WAL/snapshots are stored.
 	DataDir string `yaml:"data_dir" env:"BROKER_LOCAL_STATE_DATA_DIR" env-default:"./data/single"`
-	// SnapshotInterval triggers a periodic full snapshot when >0.
+	// SnapshotInterval triggers periodic snapshots only when SnapshotEntries is zero.
 	SnapshotInterval time.Duration `yaml:"snapshot_interval" env:"BROKER_LOCAL_STATE_SNAPSHOT_INTERVAL" env-default:"30s"`
-	// SnapshotEntries triggers a full snapshot after this many writes since the last snapshot.
+	// SnapshotEntries counts successful writes between full snapshot attempts.
 	SnapshotEntries uint64 `yaml:"snapshot_entries" env:"BROKER_LOCAL_STATE_SNAPSHOT_ENTRIES" env-default:"10000"`
 }
 

@@ -1,0 +1,36 @@
+# SkyTree standalone single-node config for ECS / bare metal.
+# Listens on all interfaces; cluster mode disabled; Badger local storage.
+
+# Allow outstanding local writes to finish during a mass disconnect.
+server:
+  shutdown:
+    grace_timeout: 60s
+
+openapi:
+  enabled: true
+  addr: ":9526"
+
+broker:
+  listeners:
+    - tcp://0.0.0.0:1883
+  local_state:
+    data_dir: /opt/skytree/data/local_state
+    snapshot_interval: 30s
+    snapshot_entries: 10000
+
+storage:
+  delivery_queue:
+    driver: single_node_badger
+  payload:
+    driver: single_node_badger
+  badger:
+    path: /opt/skytree/data/badger
+
+cluster:
+  enable: false
+
+logging:
+  level: info
+
+console:
+  enabled: false

@@ -2,7 +2,6 @@ package delivery
 
 import (
 	"context"
-	"time"
 
 	"github.com/BAN1ce/skyTree/pkg/brokerapi/message/serializer"
 	store "github.com/BAN1ce/skyTree/pkg/brokerapi/persistence"
@@ -25,16 +24,28 @@ func (s *ClientDeliveryCursorStore) EnsureSchema(ctx context.Context) error {
 	return s.persistence.EnsureSchema(ctx)
 }
 
-func (s *ClientDeliveryCursorStore) ReadCursor(ctx context.Context, clientID string) (*store.DeliveryCursor, error) {
-	return s.persistence.ReadDeliveryCursor(ctx, clientID)
+// ReadCursor 读取 expectedStateEpoch 绑定的 client cursor。
+func (s *ClientDeliveryCursorStore) ReadCursor(
+	ctx context.Context,
+	request store.DeliveryCursorReadRequest,
+) (*store.DeliveryCursor, error) {
+	return s.persistence.ReadDeliveryCursor(ctx, request)
 }
 
-func (s *ClientDeliveryCursorStore) AdvanceCursor(ctx context.Context, cursor store.DeliveryCursor) error {
+// AdvanceCursor 仅以 cursor.StateEpoch 作为唯一 fence 推进 client cursor。
+func (s *ClientDeliveryCursorStore) AdvanceCursor(
+	ctx context.Context,
+	cursor store.DeliveryCursor,
+) error {
 	return s.persistence.AdvanceDeliveryCursor(ctx, cursor)
 }
 
-func (s *ClientDeliveryCursorStore) ReadTasks(ctx context.Context, clientID string, lastTS time.Time, lastTaskID uuid.UUID, limit int) ([]*store.DeliveryTask, error) {
-	return s.persistence.ReadDeliveryTasks(ctx, clientID, lastTS, lastTaskID, limit)
+// ReadTasks 读取 expectedStateEpoch 中指定 cursor 之后的 client task。
+func (s *ClientDeliveryCursorStore) ReadTasks(
+	ctx context.Context,
+	request store.DeliveryReadRequest,
+) ([]*store.DeliveryTask, error) {
+	return s.persistence.ReadDeliveryTasks(ctx, request)
 }
 
 func (s *ClientDeliveryCursorStore) LoadMessagePayload(ctx context.Context, messageID uuid.UUID) ([]byte, error) {

@@ -1,10 +1,13 @@
 package client
 
 import (
+	"context"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/BAN1ce/skyTree/config"
+	"github.com/BAN1ce/skyTree/proto/proto_session"
 )
 
 func waitForCommits(t *testing.T, center *countingSessionCenter, want int) {
@@ -59,5 +62,93 @@ func TestMaybeTimedOutgoingCommit(t *testing.T) {
 	waitForCommits(t, center, 1)
 	if got := center.commitCount(); got != 1 {
 		t.Fatalf("expected exactly 1 timed commit, got %d", got)
+	}
+}
+
+func TestMaybeCommitOutgoingProgressSkipsAfterLifecycleCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	center := &countingSessionCenter{fakeSessionCenter: &fakeSessionCenter{}}
+	c := NewClient(&bufferConn{}, WithSessionCenter(center), WithLifecycleContext(ctx))
+	c.ID = "client-commit-canceled"
+	c.outgoingAcksSinceCommit.Store(1)
+
+	c.maybeCommitOutgoingProgress()
+	time.Sleep(20 * time.Millisecond)
+
+	if got := center.commitCount(); got != 0 {
+		t.Fatalf("expected no commit after lifecycle cancel, got %d", got)
+	}
+	if c.outgoingCommitInFlight.Load() {
+		t.Fatal("commit in-flight flag must not remain set after skipped commit")
+	}
+}
+
+func TestMaybeCommitOutgoingProgressUsesBackgroundWaitGroup(t *testing.T) {
+	center := &blockingCommitSessionCenter{
+		fakeSessionCenter: &fakeSessionCenter{},
+		started:           make(chan struct{}),
+		release:           make(chan struct{}),
+	}
+	var wg sync.WaitGroup
+	c := NewClient(&bufferConn{}, WithSessionCenter(center), WithBackgroundTaskWaitGroup(&wg))
+	c.ID = "client-commit-wg"
+	c.outgoingAcksSinceCommit.Store(1)
+
+	c.maybeCommitOutgoingProgress()
+	select {
+	case <-center.started:
+	case <-time.After(time.Second):
+		t.Fatal("commit did not start")
+	}
+
+	waitDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+		t.Fatal("background wait group finished while commit was still blocked")
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	close(center.release)
+	select {
+	case <-waitDone:
+	case <-time.After(time.Second):
+		t.Fatal("background wait group did not finish after commit release")
+	}
+}
+
+func TestCloseFlushesPendingOutgoingProgress(t *testing.T) {
+	center := &countingSessionCenter{fakeSessionCenter: &fakeSessionCenter{}}
+	c := NewClient(&bufferConn{}, WithSessionCenter(center))
+	c.ID = "client-close-flush"
+	c.ctx, c.cancel = context.WithCancelCause(context.Background())
+	c.outgoingAcksSinceCommit.Store(1)
+
+	if err := c.close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if got := center.commitCount(); got != 1 {
+		t.Fatalf("expected close to flush one outgoing progress commit, got %d", got)
+	}
+}
+
+type blockingCommitSessionCenter struct {
+	*fakeSessionCenter
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (c *blockingCommitSessionCenter) CommitOutgoingProgress(ctx context.Context, request *proto_session.CommitOutgoingProgressRequest) error {
+	c.once.Do(func() { close(c.started) })
+	select {
+	case <-c.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }

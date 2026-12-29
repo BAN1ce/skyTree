@@ -3,6 +3,7 @@ package badgerstore
 import (
 	"bytes"
 	"encoding/json"
+	"iter"
 	"time"
 
 	broker_store "github.com/BAN1ce/skyTree/pkg/brokerapi/persistence"
@@ -54,6 +55,12 @@ func (s *DeliveryStateMachine) lookupDeliveryCursor(q *readCursorQuery) (*broker
 	}
 	var out *broker_store.DeliveryCursor
 	err := s.db.View(func(txn *badger.Txn) error {
+		if stale, err := clientStateStaleInTxn(txn, q.ClientID, q.ExpectedStateEpoch); err != nil || stale {
+			if err != nil {
+				return err
+			}
+			return broker_store.ErrDeliveryStateStale
+		}
 		cursor, err := lookupDeliveryCursorInTxn(txn, q.ClientID)
 		if err != nil {
 			return err
@@ -106,9 +113,35 @@ func deliveryCursorFromValue(val []byte) (*broker_store.DeliveryCursor, error) {
 	return &broker_store.DeliveryCursor{
 		UpdatedTS:  time.Unix(0, cv.UpdatedTSUnixNano),
 		ClientID:   cv.ClientID,
+		StateEpoch: cv.StateEpoch,
 		LastTS:     time.Unix(0, cv.LastTSUnixNano),
 		LastTaskID: lastTask,
 	}, nil
+}
+
+// Badger v1 的普通迭代器会先跨过删除标记寻找下一条有效记录，再检查前缀。
+// 空队列也可能扫描后续客户端的整个历史。按原始版本迭代，在前缀边界立即停止。
+// 同一键按版本降序排列，首条即使是删除标记也必须遮住旧版本。
+func clientTasks(txn *badger.Txn, prefix, seek []byte) iter.Seq[*badger.Item] {
+	return func(yield func(*badger.Item) bool) {
+		opt := badger.DefaultIteratorOptions
+		opt.Prefix = prefix
+		opt.PrefetchValues = false
+		opt.AllVersions = true
+		it := txn.NewIterator(opt)
+		defer it.Close()
+		var last []byte
+		for it.Seek(seek); it.Valid(); it.Next() {
+			item := it.Item()
+			if bytes.Equal(last, item.Key()) {
+				continue
+			}
+			last = item.KeyCopy(last[:0])
+			if !item.IsDeletedOrExpired() && !yield(item) {
+				return
+			}
+		}
+	}
 }
 
 func (s *DeliveryStateMachine) lookupDeliveryTasks(q *readTasksQuery) ([]*broker_store.DeliveryTask, error) {
@@ -117,20 +150,24 @@ func (s *DeliveryStateMachine) lookupDeliveryTasks(q *readTasksQuery) ([]*broker
 	}
 	clientPrefix := taskKeyPrefix(q.ClientID)
 	seekKey := deliveryTaskSeekKey(q, clientPrefix)
-	out := make([]*broker_store.DeliveryTask, 0, q.Limit)
+	out := make([]*broker_store.DeliveryTask, 0, min(4, q.Limit))
 	err := s.db.View(func(txn *badger.Txn) error {
-		itOpt := badger.DefaultIteratorOptions
-		itOpt.PrefetchValues = true
-		it := txn.NewIterator(itOpt)
-		defer it.Close()
-
-		for it.Seek(seekKey); it.ValidForPrefix(clientPrefix) && len(out) < q.Limit; it.Next() {
-			task, ok, err := deliveryTaskFromItem(q.ClientID, clientPrefix, seekKey, len(out), it.Item())
+		if stale, err := clientStateStaleInTxn(txn, q.ClientID, q.ExpectedStateEpoch); err != nil || stale {
+			if err != nil {
+				return err
+			}
+			return broker_store.ErrDeliveryStateStale
+		}
+		for item := range clientTasks(txn, clientPrefix, seekKey) {
+			task, ok, err := deliveryTaskFromItem(q.ClientID, q.ExpectedStateEpoch, clientPrefix, seekKey, len(out), item)
 			if err != nil {
 				return err
 			}
 			if ok {
 				out = append(out, task)
+				if len(out) == q.Limit {
+					break
+				}
 			}
 		}
 		return nil
@@ -148,6 +185,7 @@ func deliveryTaskSeekKey(q *readTasksQuery, clientPrefix []byte) []byte {
 
 func deliveryTaskFromItem(
 	clientID string,
+	expectedStateEpoch uint64,
 	clientPrefix []byte,
 	seekKey []byte,
 	outLen int,
@@ -171,6 +209,9 @@ func deliveryTaskFromItem(
 	}); err != nil {
 		return nil, false, err
 	}
+	if tv.StateEpoch != expectedStateEpoch {
+		return nil, false, nil
+	}
 	task, ok := deliveryTaskFromValue(clientID, tsUnixNano, taskUUID, tv)
 	return task, ok, nil
 }
@@ -192,6 +233,7 @@ func deliveryTaskFromValue(clientID string, tsUnixNano int64, taskUUID uuid.UUID
 		TaskID:            taskUUID,
 		ClientID:          clientID,
 		MessageID:         msgUUID,
+		StateEpoch:        tv.StateEpoch,
 		DeliveryQoS:       tv.DeliveryQoS,
 		SubscriptionIDs:   cloneSubscriptionIDs(tv.SubscriptionIDs),
 		NoLocal:           tv.NoLocal,

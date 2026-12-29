@@ -10,6 +10,8 @@ import (
 )
 
 // Cluster 是 subscription.Center 的 Raft 客户端代理实现。
+//
+// 它不持有订阅树，只负责把订阅写入和查询请求转发给集群状态机。
 type Cluster struct {
 	cluster cluster.Client
 }
@@ -43,6 +45,26 @@ func (c *Cluster) CreateSub(ctx context.Context, option *proto.SubRequest) (*pro
 func (c *Cluster) DeleteSub(ctx context.Context, option *proto.UnSubRequest) (*proto.UnSubResponse, error) {
 	resp := &proto.UnSubResponse{}
 	data, err := statemachine.EncodeUpdate(option)
+	if err != nil {
+		return nil, err
+	}
+	result, err := c.cluster.Write(ctx, data)
+	if err != nil {
+		return nil, err
+	}
+	if err := statemachine.DecodeUpdateResult(result, resp); err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+// ApplyClientStateTransition 通过单条 Raft 日志幂等切换 client epoch、owner 和订阅生命周期。
+func (c *Cluster) ApplyClientStateTransition(
+	ctx context.Context,
+	req *proto.ApplyClientStateTransitionRequest,
+) (*proto.ApplyClientStateTransitionResponse, error) {
+	resp := &proto.ApplyClientStateTransitionResponse{}
+	data, err := statemachine.EncodeUpdate(req)
 	if err != nil {
 		return nil, err
 	}
@@ -156,23 +178,6 @@ func (c *Cluster) GetSubTree(ctx context.Context, req *proto.GetSubTreeRequest) 
 	}
 
 	return nil, fmt.Errorf("unexpected response type %T", result)
-}
-
-// SetClientOwnerToken 通过 Raft 写入设置客户端当前 owner token。
-func (c *Cluster) SetClientOwnerToken(ctx context.Context, req *proto.SetClientOwnerTokenRequest) (*proto.SetClientOwnerTokenResponse, error) {
-	resp := &proto.SetClientOwnerTokenResponse{}
-	data, err := statemachine.EncodeUpdate(req)
-	if err != nil {
-		return nil, err
-	}
-	result, err := c.cluster.Write(ctx, data)
-	if err != nil {
-		return nil, err
-	}
-	if err := statemachine.DecodeUpdateResult(result, resp); err != nil {
-		return nil, err
-	}
-	return resp, nil
 }
 
 // GetClientSubscriptions 通过 Raft 读取客户端当前订阅。

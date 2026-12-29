@@ -8,6 +8,7 @@ import "google/protobuf/empty.proto";
 // ClientDeliveryNotify is the node-to-node notification service for client delivery events.
 //
 service ClientDeliveryNotify {
+  rpc Append (AppendQueueRequest) returns (AppendQueueResponse);
   rpc Notify (ClientDeliveryNotifyRequest) returns (google.protobuf.Empty);
 }
 
@@ -47,3 +48,26 @@ message ClientDeliveryNotifyRequest {
   map<string, ClientDeliveryOptions> ClientOptions = 6;
 }
 
+
+// Append runs on the configured queue owner. Inline messages omit the legacy MessageID so old writers reject them.
+message AppendQueueRequest {
+  string ClientID = 1;
+  uint64 StateEpoch = 2;
+  string MessageID = 3;
+  int64 CreatedNano = 4;
+  int32 QoS = 5;
+  string SubscriptionIDsJSON = 6;
+  bool NoLocal = 7;
+  bool RAP = 8;
+  string ShareGroup = 9;
+  string SharedTaskID = 10;
+  InlineQueueMessage Inline = 11;
+}
+message InlineQueueMessage {
+  string MessageID = 1;
+  bytes Payload = 2;
+}
+message AppendQueueResponse {
+  string TaskID = 1;
+  uint32 Status = 2;
+}

@@ -42,6 +42,12 @@ type walBackend interface {
 type Engine struct {
 	name string
 
+	// queueMu 只保护排队和关闭入口。等待 WAL 落盘时，后来者可以继续组批。
+	queueMu  sync.Mutex
+	tail     *writeBatch
+	closed   bool
+	closeErr error
+
 	mu sync.RWMutex
 	sm smAdapter
 
@@ -51,9 +57,11 @@ type Engine struct {
 	appliedIndex uint64
 	nextIndex    uint64
 
-	snapshotEntries  uint64
-	snapshotInterval time.Duration
-	sinceSnapshot    uint64
+	snapshotEntries    uint64
+	snapshotInterval   time.Duration
+	writesSinceAttempt uint64
+
+	failedErr error
 
 	stopOnce  sync.Once
 	stopCh    chan struct{}
@@ -157,6 +165,7 @@ func (e *Engine) replayWALEntries(ents []raftpb.Entry, hasSnapshot bool) (bool, 
 			}
 			replayedAny = true
 			lastApplied = ent.Index
+			e.writesSinceAttempt++
 		case entryType == walEntryTypePending:
 			if _, ok := committed[ent.Index]; !ok {
 				logger.Logger.Warn().
@@ -170,11 +179,16 @@ func (e *Engine) replayWALEntries(ents []raftpb.Entry, hasSnapshot bool) (bool, 
 			}
 			replayedAny = true
 			lastApplied = ent.Index
+			e.writesSinceAttempt++
 		case entryType == walEntryTypeCommit:
 			continue
 		}
 	}
 
+	// 重启只恢复本轮进度，不补做已经跨过的快照周期。
+	if e.snapshotEntries > 0 {
+		e.writesSinceAttempt %= e.snapshotEntries
+	}
 	return replayedAny, lastApplied, lastWALIndex, nil
 }
 
@@ -203,7 +217,7 @@ func shouldSkipReplayEntry(ent raftpb.Entry, hasSnapshot bool, appliedIndex uint
 }
 
 func (e *Engine) startTicker() {
-	if e.snapshotInterval <= 0 {
+	if e.snapshotEntries > 0 || e.snapshotInterval <= 0 {
 		return
 	}
 	e.hasTicker = true
@@ -225,59 +239,13 @@ func (e *Engine) startTicker() {
 func (e *Engine) maybeSnapshotByTimer() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.sinceSnapshot == 0 {
+	if e.failedErr != nil {
+		return e.failedErr
+	}
+	if e.writesSinceAttempt == 0 {
 		return nil
 	}
 	return e.takeSnapshotLocked()
-}
-
-func (e *Engine) Write(updateBytes []byte) (statemachine.Result, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	if err := e.validateUpdate(updateBytes); err != nil {
-		return statemachine.Result{}, err
-	}
-
-	idx := e.nextIndex
-	ent := raftpb.Entry{
-		Index: idx,
-		Term:  1,
-		Type:  raftpb.EntryNormal,
-		Data:  encodePendingWALEntry(idx, updateBytes),
-	}
-	if err := e.wal.Save(idx, []raftpb.Entry{ent}); err != nil {
-		return statemachine.Result{}, err
-	}
-	e.nextIndex = idx + 1
-
-	commitIdx := e.nextIndex
-	commitEnt := raftpb.Entry{
-		Index: commitIdx,
-		Term:  1,
-		Type:  raftpb.EntryNormal,
-		Data:  encodeCommitWALEntry(idx),
-	}
-	if err := e.wal.Save(commitIdx, []raftpb.Entry{commitEnt}); err != nil {
-		e.nextIndex = commitIdx + 1
-		return statemachine.Result{}, err
-	}
-	e.nextIndex = commitIdx + 1
-
-	res, err := e.sm.Update(updateBytes)
-	if err != nil {
-		return res, err
-	}
-
-	e.appliedIndex = idx
-	e.sinceSnapshot++
-
-	if e.snapshotEntries > 0 && e.sinceSnapshot >= e.snapshotEntries {
-		if err := e.takeSnapshotLocked(); err != nil {
-			logger.Logger.Error().Err(err).Str("name", e.name).Msg("snapshot failed after entry threshold")
-		}
-	}
-	return res, nil
 }
 
 func (e *Engine) validateUpdate(updateBytes []byte) error {
@@ -317,30 +285,48 @@ func decodeWALEntry(data []byte) (byte, uint64, []byte, bool) {
 	return entryType, index, data[headerSize:], true
 }
 
+// Err 返回关闭或 WAL I/O 故障。与状态机共用内存的非持久操作也必须检查此状态。
+func (e *Engine) Err() error {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.failedErr
+}
+
 func (e *Engine) Read(req interface{}) (interface{}, error) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
+	if e.failedErr != nil {
+		return nil, e.failedErr
+	}
 	return e.sm.Lookup(req)
 }
 
+// Close 停止接收新写入，等已排队的写入完成再关闭 WAL。
 func (e *Engine) Close() error {
-	e.stopOnce.Do(func() { close(e.stopCh) })
+	e.stopOnce.Do(func() {
+		e.queueMu.Lock()
+		e.closed = true
+		last := e.tail
+		e.queueMu.Unlock()
 
-	if e.hasTicker {
-		<-e.doneCh
-	} else {
-		// If ticker wasn't started, doneCh is never closed; close it here.
-		select {
-		case <-e.doneCh:
-		default:
+		close(e.stopCh)
+		if e.hasTicker {
+			<-e.doneCh
+		} else {
 			close(e.doneCh)
 		}
-	}
-
-	if e.wal != nil {
-		return e.wal.Close()
-	}
-	return nil
+		if last != nil {
+			<-last.done
+		}
+		// 已离开队列的批次仍可能持有状态机写锁。
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		e.failedErr = errClosed
+		if e.wal != nil {
+			e.closeErr = e.wal.Close()
+		}
+	})
+	return e.closeErr
 }
 
 func (e *Engine) takeSnapshotLocked() error {
@@ -355,16 +341,17 @@ func (e *Engine) takeSnapshotLocked() error {
 		return err
 	}
 	meta := SnapshotMeta{Index: e.appliedIndex, Term: 1}
-	if err := e.snap.Save(meta, data); err != nil {
+	// 登记后才发布新文件。若文件落盘失败，旧快照和增量 WAL 仍可恢复。
+	if err := e.wal.SaveSnapshot(meta); err != nil {
 		return err
 	}
-	if err := e.wal.SaveSnapshot(meta); err != nil {
+	if err := e.snap.Save(meta, data); err != nil {
 		return err
 	}
 	if err := e.wal.ReleaseLockTo(meta.Index); err != nil {
 		return err
 	}
-	e.sinceSnapshot = 0
+	e.writesSinceAttempt = 0
 	return nil
 }
 

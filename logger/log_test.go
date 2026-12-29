@@ -161,6 +161,7 @@ func TestLoggerTimeFormat(t *testing.T) {
 
 func TestLoadWithHookFallsBackToDefaultLevelWhenInvalid(t *testing.T) {
 	origLogger := Logger
+	Logger = newDefaultLogger()
 	origLevel := zerolog.GlobalLevel()
 	t.Cleanup(func() {
 		Logger = origLogger
@@ -176,6 +177,7 @@ func TestLoadWithHookFallsBackToDefaultLevelWhenInvalid(t *testing.T) {
 
 func TestLoadWithHookFallsBackToConsoleWhenLogDirUnavailable(t *testing.T) {
 	origLogger := Logger
+	Logger = newDefaultLogger()
 	origLevel := zerolog.GlobalLevel()
 	t.Cleanup(func() {
 		Logger = origLogger
@@ -196,4 +198,38 @@ func TestLoadWithHookFallsBackToConsoleWhenLogDirUnavailable(t *testing.T) {
 	assert.NotNil(t, Logger)
 	assert.Equal(t, zerolog.DebugLevel, zerolog.GlobalLevel())
 	assert.Equal(t, "debug", Logger.GetConfig().Level)
+}
+
+func TestConcurrentLoggerReload(t *testing.T) {
+	orig := Logger
+	Logger = newDefaultLogger()
+	level := zerolog.GlobalLevel()
+	t.Cleanup(func() { Logger = orig; zerolog.SetGlobalLevel(level) })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 100; i++ {
+			LoadWithHook(nil, config.Log{Level: "warn"})
+		}
+	}()
+	for i := 0; i < 100; i++ {
+		Logger.Warn().Msg("test")
+		_ = Logger.GetConfig()
+		_ = Logger.GetHook()
+	}
+	<-done
+}
+
+func TestExistingLoggerUsesReloadedOutput(t *testing.T) {
+	old, level := Logger, zerolog.GlobalLevel()
+	t.Cleanup(func() { Logger = old; zerolog.SetGlobalLevel(level) })
+	Logger = newDefaultLogger()
+	child := Logger.With().Str("component", "test").Logger()
+	path := filepath.Join(t.TempDir(), "broker.log")
+	LoadWithHook(zerolog.HookFunc(func(e *zerolog.Event, _ zerolog.Level, _ string) { e.Str("hook", "active") }), config.Log{Level: "info", File: path})
+	child.Info().Msg("after reload")
+	out, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Contains(t, string(out), `"hook":"active"`)
+	assert.Contains(t, string(out), "after reload")
 }

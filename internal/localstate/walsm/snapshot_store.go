@@ -34,11 +34,30 @@ func (s *SnapshotStore) Save(meta SnapshotMeta, data []byte) error {
 	tmp := filepath.Join(s.dir, fmt.Sprintf(".snapshot-%d-%d.tmp", meta.Index, meta.Term))
 	dst := filepath.Join(s.dir, snapshotFileName(meta))
 
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp)
+	if _, err = f.Write(data); err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.Remove(tmp)
+		return err
+	}
+	// 在释放旧 WAL 之前，确保重命名已持久化。
+	dir, err := os.Open(s.dir)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	if err := dir.Sync(); err != nil {
 		return err
 	}
 	return s.cleanupKeepOnly(dst)
@@ -118,6 +137,9 @@ func (s *SnapshotStore) cleanupKeepOnly(keep string) error {
 	}
 	for _, e := range entries {
 		if e.IsDir() {
+			continue
+		}
+		if _, ok := parseSnapshotFileName(e.Name()); !ok {
 			continue
 		}
 		path := filepath.Join(s.dir, e.Name())

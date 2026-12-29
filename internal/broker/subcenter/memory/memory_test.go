@@ -14,9 +14,13 @@ import (
 func BenchmarkSub(b *testing.B) {
 	center := NewMemorySubCenter()
 	for i := 0; i < b.N; i++ {
+		clientID := uuid.NewString()
+		activateTestClient(b, center, clientID, "benchmark-owner", 1)
 		_, err := center.CreateSub(context.TODO(), &proto2.SubRequest{
-			Topics:   randSubOption(),
-			ClientID: uuid.NewString(),
+			Topics:     randSubOption(),
+			ClientID:   clientID,
+			OwnerToken: "benchmark-owner",
+			StateEpoch: 1,
 		})
 		if err != nil {
 			b.Errorf("CreateSub err: %v", err)
@@ -43,8 +47,9 @@ func randomTopic() string {
 
 func TestDeleteSub_ReturnsOneAckPerRequestedTopic(t *testing.T) {
 	center := NewMemorySubCenter()
+	activateTestClient(t, center, "client-a", "owner-a", 1)
 	_, err := center.CreateSub(context.TODO(), &proto2.SubRequest{
-		ClientID: "client-a",
+		ClientID: "client-a", OwnerToken: "owner-a", StateEpoch: 1,
 		Topics: []*proto2.SubOption{
 			{Topic: "a/one", QoS: 1},
 			{Topic: "a/two", QoS: 1},
@@ -55,8 +60,8 @@ func TestDeleteSub_ReturnsOneAckPerRequestedTopic(t *testing.T) {
 	}
 
 	resp, err := center.DeleteSub(context.TODO(), &proto2.UnSubRequest{
-		ClientID: "client-a",
-		Topics:   []string{"a/one", "a/two", "a/missing"},
+		ClientID: "client-a", OwnerToken: "owner-a", StateEpoch: 1,
+		Topics: []string{"a/one", "a/two", "a/missing"},
 	})
 	if err != nil {
 		t.Fatalf("DeleteSub: %v", err)
@@ -75,9 +80,10 @@ func TestDeleteSub_ReturnsOneAckPerRequestedTopic(t *testing.T) {
 
 func TestDeleteSub_MissingShardReturnsNoSubscriptionExisted(t *testing.T) {
 	center := NewMemorySubCenter()
+	activateTestClient(t, center, "client-a", "owner-a", 1)
 	resp, err := center.DeleteSub(context.TODO(), &proto2.UnSubRequest{
-		ClientID: "client-a",
-		Topics:   []string{"a/missing"},
+		ClientID: "client-a", OwnerToken: "owner-a", StateEpoch: 1,
+		Topics: []string{"a/missing"},
 	})
 	if err != nil {
 		t.Fatalf("DeleteSub: %v", err)
@@ -98,8 +104,9 @@ func TestGetShareGroupMembersReturnsStableOrder(t *testing.T) {
 		{clientID: "client-a", topic: "$share/g/a"},
 		{clientID: "client-b", topic: "$share/g/a"},
 	} {
+		activateTestClient(t, center, sub.clientID, "owner-"+sub.clientID, 1)
 		_, err := center.CreateSub(context.TODO(), &proto2.SubRequest{
-			ClientID: sub.clientID,
+			ClientID: sub.clientID, OwnerToken: "owner-" + sub.clientID, StateEpoch: 1,
 			Topics: []*proto2.SubOption{
 				{Topic: sub.topic, QoS: 1},
 			},
@@ -125,5 +132,15 @@ func TestGetShareGroupMembersReturnsStableOrder(t *testing.T) {
 				t.Fatalf("members not sorted: got %v, want %v", got, want)
 			}
 		}
+	}
+}
+
+func activateTestClient(t testing.TB, center *MemorySubCenter, clientID, owner string, epoch uint64) {
+	t.Helper()
+	_, err := center.ApplyClientStateTransition(context.Background(), &proto2.ApplyClientStateTransitionRequest{
+		Transition: transition("activate-"+clientID, clientID, 1, 0, epoch, owner),
+	})
+	if err != nil {
+		t.Fatalf("activate test client: %v", err)
 	}
 }

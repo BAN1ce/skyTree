@@ -17,7 +17,7 @@ type AuthPacketPlugin struct {
 }
 
 // NewAuthPacketPlugin 创建AUTH报文处理插件
-func NewAuthPacketPlugin(authCfg config.AuthConfig) *AuthPacketPlugin {
+func NewAuthPacketPlugin(authCfg config.AuthPacketConfig) *AuthPacketPlugin {
 	// 如果未启用，返回nil
 	if !authCfg.Enabled {
 		return nil
@@ -33,7 +33,7 @@ func NewAuthPacketPlugin(authCfg config.AuthConfig) *AuthPacketPlugin {
 		logger.Logger.Info().Str("endpoint", authCfg.HTTPEndpoint).
 			Msg("AUTH plugin using HTTP provider")
 	} else if authCfg.GRPCEndpoint != "" {
-		provider, err := auth_grpc.NewGRPCProvider(authCfg.GRPCEndpoint, authCfg.Timeout)
+		provider, err := auth_grpc.NewGRPCProvider(authCfg.GRPCEndpoint, authCfg.Timeout, authCfg.GRPCTLS)
 		if err != nil {
 			logger.Logger.Error().Err(err).Str("endpoint", authCfg.GRPCEndpoint).
 				Msg("failed to create gRPC auth provider, AUTH will not work")

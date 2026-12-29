@@ -14,6 +14,8 @@ func InitialMembers(c appcfg.Cluster) map[uint64]string {
 
 func NodeHostConfig(c appcfg.Cluster) dbconfig.NodeHostConfig {
 	return dbconfig.NodeHostConfig{
+		// Limit each Pebble shard to a 16 MiB target without changing shard mapping.
+		Expert:         dbconfig.ExpertConfig{LogDB: dbconfig.GetSmallMemLogDBConfig()},
 		WALDir:         fmt.Sprintf("%s_wal_%d", c.DataDir, c.LocalNodeID),
 		NodeHostDir:    fmt.Sprintf("%s_%d", c.DataDir, c.LocalNodeID),
 		RTTMillisecond: 10,

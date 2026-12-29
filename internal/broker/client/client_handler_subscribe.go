@@ -24,16 +24,10 @@ import (
 // 并异步补发 retained message。
 func (i *InnerHandler) handleSub(ctx context.Context, subscribe *packets.Subscribe) error {
 	subAck, subAckContent := newSubAckPacket(subscribe.PacketID)
-	if handled, err := i.rejectSubscribeByPlugin(ctx, subscribe, subAck, subAckContent); handled || err != nil {
-		return err
-	}
-
 	precheck, err := i.precheckSubscribe(subscribe)
 	if err != nil {
 		return err
 	}
-
-	existedSessionSubs := i.readExistingSessionSubscriptions(subscribe)
 
 	if precheck.allRejected() {
 		appendRejectedSubAckReasons(subAckContent, precheck.rejectedReasons)
@@ -41,20 +35,25 @@ func (i *InnerHandler) handleSub(ctx context.Context, subscribe *packets.Subscri
 		return nil
 	}
 
-	grantedQoS, err := i.createSubscriptions(precheck.subscribeForCreate(subscribe))
+	subscribeForCreate := precheck.subscribeForCreate(subscribe)
+	if handled, err := i.rejectSubscribeByPlugin(ctx, subscribeForCreate, subAck, subAckContent); handled || err != nil {
+		return err
+	}
+
+	result, err := i.createSubscriptions(subscribeForCreate)
 	if err != nil {
 		return err
 	}
 
 	brokerCfg := i.client.brokerRuntimeConfig()
-	ackResult := buildSubAckReasons(subAckContent, subscribe, precheck.rejectedReasons, grantedQoS, &brokerCfg.ConnectAckProperty)
+	ackResult := buildSubAckReasons(subAckContent, subscribe, precheck.rejectedReasons, result, &brokerCfg.ConnectAckProperty)
 	if err := i.client.write(&clientcap.WritePacket{Packet: subAck}); err != nil {
 		return err
 	}
 
 	i.registerSuccessfulSharedSubscriptions(ackResult.successSubs, ackResult.successGrantedQoS)
-	if len(ackResult.successSubs) > 0 {
-		go i.sendRetainedAfterSubscribe(i.client.getCtx(), &packets.Subscribe{Subscriptions: ackResult.successSubs}, existedSessionSubs)
+	if len(ackResult.retained) > 0 {
+		go i.sendRetainedAfterSubscribe(i.client.getCtx(), &packets.Subscribe{Subscriptions: ackResult.retained})
 	}
 	return nil
 }
@@ -119,8 +118,19 @@ func (i *InnerHandler) applySubscribeTopicValidation(subscribe *packets.Subscrib
 		if sharedsubscription.IsSharedSubscription(sub.Topic) && sub.NoLocal {
 			return i.failProtocol("No Local is not allowed on shared subscriptions")
 		}
+		if reason, reject := reservedTopicSubscribeRejection(sub.Topic, i.reservedTopicConfig()); reject {
+			result.reject(idx, reason)
+			continue
+		}
 	}
 	return nil
+}
+
+func (i *InnerHandler) reservedTopicConfig() ReservedTopicConfig {
+	if i == nil || i.client == nil || i.client.component == nil {
+		return ReservedTopicConfig{}
+	}
+	return i.client.component.cfg.ReservedTopics
 }
 
 // validateSubscriptionIdentifier 校验 MQTT5 Subscription Identifier 取值范围。
@@ -215,37 +225,8 @@ func (r subscribePrecheckResult) subscribeForCreate(subscribe *packets.Subscribe
 	return subscribe
 }
 
-// readExistingSessionSubscriptions 读取当前会话已存在订阅，用于 Retain Handling 判定。
-func (i *InnerHandler) readExistingSessionSubscriptions(subscribe *packets.Subscribe) map[string]bool {
-	existedSessionSubs := make(map[string]bool)
-	if len(subscribe.Subscriptions) == 0 || i.client.component == nil || i.client.component.stateRouter == nil {
-		return existedSessionSubs
-	}
-	subsResp, err := i.client.component.stateRouter.ListClientSubscriptions(
-		i.client.getCtx(),
-		staterouter.ListClientSubscriptionsRequest{
-			BrokerNodeID: i.client.clusterRuntimeConfig().LocalNodeID,
-			ClientID:     i.client.getID(),
-		},
-	)
-	if err != nil {
-		logger.Logger.Warn().Err(err).Str("client", i.client.metaString()).Msg("failed to read subscriptions for RH decision")
-		return existedSessionSubs
-	}
-	if subsResp == nil || subsResp.Topics == nil {
-		return existedSessionSubs
-	}
-	currentSubs := subsResp.Topics
-	for _, sub := range subscribe.Subscriptions {
-		if sub.Topic != "" && currentSubs[sub.Topic] != nil {
-			existedSessionSubs[sub.Topic] = true
-		}
-	}
-	return existedSessionSubs
-}
-
-// createSubscriptions 逐条创建订阅并收集 sub-center 返回的授权 QoS。
-func (i *InnerHandler) createSubscriptions(subscribe *packets.Subscribe) ([]int32, error) {
+// createSubscriptions 返回写入时逐项确定的授权与首次创建结果。
+func (i *InnerHandler) createSubscriptions(subscribe *packets.Subscribe) (*staterouter.SubscribeResponse, error) {
 	if i.client.component == nil || i.client.component.stateRouter == nil {
 		return nil, fmt.Errorf("state router is nil")
 	}
@@ -253,6 +234,7 @@ func (i *InnerHandler) createSubscriptions(subscribe *packets.Subscribe) ([]int3
 		BrokerNodeID: i.client.clusterRuntimeConfig().LocalNodeID,
 		ClientID:     i.client.getID(),
 		OwnerToken:   i.client.getOwnerToken(),
+		StateEpoch:   i.client.getStateEpoch(),
 		Subscribe:    subscribe,
 		MaxQoS:       i.client.brokerRuntimeConfig().ConnectAckProperty.MaxQos,
 	})
@@ -260,10 +242,11 @@ func (i *InnerHandler) createSubscriptions(subscribe *packets.Subscribe) ([]int3
 		logger.Logger.Error().Err(err).Str("client", i.client.getID()).Msg("create sub error")
 		return nil, err
 	}
-	return rsp.GrantedQoS, nil
+	return rsp, nil
 }
 
 type subAckBuildResult struct {
+	retained          []packets.SubOptions
 	successSubs       []packets.SubOptions
 	successGrantedQoS []int32
 }
@@ -273,22 +256,24 @@ func buildSubAckReasons(
 	subAckContent *packets.Suback,
 	subscribe *packets.Subscribe,
 	rejectedReasons []byte,
-	grantedQoS []int32,
+	result *staterouter.SubscribeResponse,
 	prop *config.ConnectAckProperty,
 ) subAckBuildResult {
 	successSubs := make([]packets.SubOptions, 0, len(subscribe.Subscriptions))
 	successGranted := make([]int32, 0, len(subscribe.Subscriptions))
+	var retained []packets.SubOptions
 	validIdx := 0
 	for idx, sub := range subscribe.Subscriptions {
 		if rejectedReasons[idx] != 0 {
 			subAckContent.Reasons = append(subAckContent.Reasons, rejectedReasons[idx])
 			continue
 		}
-		if validIdx >= len(grantedQoS) {
+		if result == nil || validIdx >= len(result.GrantedQoS) {
 			subAckContent.Reasons = append(subAckContent.Reasons, 0x80)
 			continue
 		}
-		ack := subscribeAckQoS(sub, grantedQoS[validIdx], prop)
+		ack := subscribeAckQoS(sub, result.GrantedQoS[validIdx], prop)
+		created := validIdx < len(result.Created) && result.Created[validIdx]
 		validIdx++
 		if ack < 0 {
 			subAckContent.Reasons = append(subAckContent.Reasons, 0x80)
@@ -297,8 +282,12 @@ func buildSubAckReasons(
 		subAckContent.Reasons = append(subAckContent.Reasons, subscription.Int32ToQoS(ack))
 		successSubs = append(successSubs, sub)
 		successGranted = append(successGranted, ack)
+		if !sharedsubscription.IsSharedSubscription(sub.Topic) && sub.Topic != "" &&
+			(sub.RetainHandling == 0 || (sub.RetainHandling == packets.RetainSendOnSubscribeIfNew && created)) {
+			retained = append(retained, sub)
+		}
 	}
-	return subAckBuildResult{successSubs: successSubs, successGrantedQoS: successGranted}
+	return subAckBuildResult{retained: retained, successSubs: successSubs, successGrantedQoS: successGranted}
 }
 
 // subscribeAckQoS 对授权 QoS 进行服务端最大 QoS 限幅。
@@ -371,22 +360,16 @@ func invalidSubscribeTopicFilter(filter string) bool {
 // sendRetainedAfterSubscribe 在订阅成功后按 MQTT5 Retain Handling 规则补发 retained 消息。
 //
 // 这里替代旧的 topic-store 拉取链路，不再需要为每个 subTopic 启动独立 runner。
-func (i *InnerHandler) sendRetainedAfterSubscribe(ctx context.Context, subscribe *packets.Subscribe, existedSessionSubs map[string]bool) {
+func (i *InnerHandler) sendRetainedAfterSubscribe(ctx context.Context, subscribe *packets.Subscribe) {
 	if !i.canSendRetainedAfterSubscribe(subscribe) {
 		return
 	}
 
-	currentSessionSubs := cloneSessionSubscriptionState(existedSessionSubs)
-
-	// 每个成功订阅单独判断 RH 规则；通配符订阅需要先扫描匹配到的 retained topic。
 	for _, sub := range subscribe.Subscriptions {
 		if ctx != nil && ctx.Err() != nil {
 			return
 		}
-		if shouldSendRetainedForSubscription(sub, currentSessionSubs) {
-			i.sendRetainedForTopicFilter(ctx, sub.Topic)
-		}
-		markSubscriptionAsExistingForRetainHandling(sub, &currentSessionSubs)
+		i.sendRetainedForTopicFilter(ctx, sub.Topic)
 	}
 }
 
@@ -396,41 +379,6 @@ func (i *InnerHandler) canSendRetainedAfterSubscribe(subscribe *packets.Subscrib
 		return false
 	}
 	return i.mqtt5RetainAvailable() && subscribe != nil && len(subscribe.Subscriptions) > 0
-}
-
-// shouldSendRetainedForSubscription 根据 Retain Handling 策略决定是否补发 retained。
-func shouldSendRetainedForSubscription(sub packets.SubOptions, existedSessionSubs map[string]bool) bool {
-	// MQTT5: shared subscriptions do not receive retained messages on subscribe.
-	if sharedsubscription.IsSharedSubscription(sub.Topic) {
-		return false
-	}
-	if sub.Topic == "" || sub.RetainHandling == 0x02 {
-		return false
-	}
-	return sub.RetainHandling != 0x01 || existedSessionSubs == nil || !existedSessionSubs[sub.Topic]
-}
-
-// cloneSessionSubscriptionState 深拷贝订阅存在性状态表。
-func cloneSessionSubscriptionState(in map[string]bool) map[string]bool {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make(map[string]bool, len(in))
-	for topicFilter, existed := range in {
-		out[topicFilter] = existed
-	}
-	return out
-}
-
-// markSubscriptionAsExistingForRetainHandling 在 RH=1 时标记该订阅已存在。
-func markSubscriptionAsExistingForRetainHandling(sub packets.SubOptions, existedSessionSubs *map[string]bool) {
-	if sub.RetainHandling != 0x01 || sub.Topic == "" || sharedsubscription.IsSharedSubscription(sub.Topic) {
-		return
-	}
-	if *existedSessionSubs == nil {
-		*existedSessionSubs = make(map[string]bool)
-	}
-	(*existedSessionSubs)[sub.Topic] = true
 }
 
 // sendRetainedForTopicFilter 处理单个 topic filter 的 retained 补发入口。
@@ -475,20 +423,26 @@ func retainedTopicFilterForSubscription(topicFilter string) string {
 
 // getRetainedMessageSubscriptionOptions 查询 retained 消息对应的订阅选项。
 //
-// 返回值包含最终投递 QoS、是否保留原 retain 标记，以及需要附加的 Subscription Identifier。
-func (i *InnerHandler) getRetainedMessageSubscriptionOptions(ctx context.Context, topicName, publisherClientID string) (winnerQoS int32, winnerRAP bool, subIDs []int32, ok bool) {
-	// 默认按原消息 retain 标记投递。
-	winnerQoS = 0
-	winnerRAP = true
-	subIDs = nil
+// 新订阅触发的保留消息始终带 RETAIN，只需选取最高 QoS 并附上所有匹配的订阅标识。
+func (i *InnerHandler) getRetainedMessageSubscriptionOptions(ctx context.Context, topicName, publisherClientID string) (qos int32, subIDs []int32, ok bool) {
 	matches, ok := i.retainedMatchesForClient(ctx, topicName, publisherClientID)
 	if !ok {
-		return winnerQoS, winnerRAP, subIDs, false
+		return 0, nil, false
 	}
-	return chooseRetainedSubscriptionOptions(matches)
+	ok = false
+	for _, ms := range matches {
+		if ms == nil {
+			continue
+		}
+		ok = true
+		qos = max(qos, ms.GetQoS())
+		if sid := ms.GetSubscriptionIdentifier(); sid > 0 {
+			subIDs = append(subIDs, sid)
+		}
+	}
+	return qos, subIDs, ok
 }
 
-// retainedMatchesForClient 读取当前客户端对 retained topic 的匹配订阅集合。
 func (i *InnerHandler) retainedMatchesForClient(ctx context.Context, topicName, publisherClientID string) ([]*proto2.MatchedSubscription, bool) {
 	if i.client.component == nil || i.client.component.subCenter == nil {
 		return nil, false
@@ -508,81 +462,6 @@ func (i *InnerHandler) retainedMatchesForClient(ctx context.Context, topicName, 
 	return nil, false
 }
 
-type retainedSubscriptionWinner struct {
-	qos         int32
-	rap         bool
-	filter      string
-	wildcardCnt int
-	depth       int
-	set         bool
-}
-
-// chooseRetainedSubscriptionOptions 按优先级规则挑选 retained 投递使用的订阅参数。
-func chooseRetainedSubscriptionOptions(matches []*proto2.MatchedSubscription) (int32, bool, []int32, bool) {
-	winner := retainedSubscriptionWinner{rap: true}
-	subIDs := make([]int32, 0)
-	for _, ms := range matches {
-		if ms == nil {
-			continue
-		}
-		if winner.better(ms) {
-			winner.update(ms)
-		}
-		if sid := ms.GetSubscriptionIdentifier(); sid > 0 {
-			subIDs = append(subIDs, sid)
-		}
-	}
-	return winner.qos, winner.rap, subIDs, winner.set
-}
-
-// better 比较两个候选订阅，决定 retained 投递参数优先级。
-func (w retainedSubscriptionWinner) better(ms *proto2.MatchedSubscription) bool {
-	qos := ms.GetQoS()
-	filter := ms.GetTopicFilter()
-	wildcardCnt, depth := retainedFilterMetrics(filter)
-	if !w.set {
-		return true
-	}
-	if qos != w.qos {
-		return qos > w.qos
-	}
-	if wildcardCnt != w.wildcardCnt {
-		return wildcardCnt < w.wildcardCnt
-	}
-	if depth != w.depth {
-		return depth > w.depth
-	}
-	return filter < w.filter
-}
-
-// update 用候选订阅刷新 retained 投递的当前最优解。
-func (w *retainedSubscriptionWinner) update(ms *proto2.MatchedSubscription) {
-	w.qos = ms.GetQoS()
-	w.rap = ms.GetRetainAsPublished()
-	w.filter = ms.GetTopicFilter()
-	w.wildcardCnt, w.depth = retainedFilterMetrics(w.filter)
-	w.set = true
-}
-
-// retainedFilterMetrics 计算过滤器的通配符数量和层级深度。
-func retainedFilterMetrics(filter string) (wildcardCnt int, depth int) {
-	for _, ch := range filter {
-		if ch == '+' || ch == '#' {
-			wildcardCnt++
-		}
-	}
-	if filter == "" {
-		return wildcardCnt, 0
-	}
-	depth = 1
-	for _, ch := range filter {
-		if ch == '/' {
-			depth++
-		}
-	}
-	return wildcardCnt, depth
-}
-
 // filterNoLocalRetainedMatches 过滤掉 No Local 规则不允许的 retained 匹配结果。
 func filterNoLocalRetainedMatches(matches []*proto2.MatchedSubscription, clientID, publisherClientID string) []*proto2.MatchedSubscription {
 	if len(matches) == 0 {
@@ -599,21 +478,6 @@ func filterNoLocalRetainedMatches(matches []*proto2.MatchedSubscription, clientI
 		out = append(out, ms)
 	}
 	return out
-}
-
-// applySubscriptionOptionsToPublish 把 MQTT5 订阅选项应用到即将投递的 PUBLISH。
-//
-// 主要处理 RAP(Retain As Published) 和 Subscription Identifier。
-func applySubscriptionOptionsToPublish(publishContent *packets.Publish, winnerRAP bool, subIDs []int32) {
-	if publishContent == nil {
-		return
-	}
-
-	// RAP=false 时，本次投递强制把 retain 标记清零。
-	if !winnerRAP {
-		publishContent.Retain = false
-	}
-	setPublishSubscriptionIdentifiers(publishContent, subIDs)
 }
 
 // sendRetainedForTopic 向当前客户端发送某个具体 topic 的 retained PUBLISH。
@@ -635,7 +499,7 @@ func (i *InnerHandler) sendRetainedForTopic(ctx context.Context, topicName strin
 	}
 
 	publisherClientID := rm.SendClientID
-	winnerQoS, winnerRAP, subIDs, ok := i.getRetainedMessageSubscriptionOptions(ctx, topicName, publisherClientID)
+	winnerQoS, subIDs, ok := i.getRetainedMessageSubscriptionOptions(ctx, topicName, publisherClientID)
 	if !ok {
 		return
 	}
@@ -654,7 +518,9 @@ func (i *InnerHandler) sendRetainedForTopic(ctx context.Context, topicName strin
 	defer packetpool.PublishPool.Put(newPublishPacket)
 
 	if publishContent, ok := newPublishPacket.Content.(*packets.Publish); ok {
-		applySubscriptionOptionsToPublish(publishContent, winnerRAP, subIDs)
+		// MQTT 5 §3.8.3.1：新订阅补发的保留消息始终带 RETAIN，RAP 只控制实时转发。
+		publishContent.Retain = true
+		setPublishSubscriptionIdentifiers(publishContent, subIDs)
 		if winnerQoS < 0 {
 			winnerQoS = 0
 		}
@@ -750,6 +616,7 @@ func (i *InnerHandler) deleteValidSubscriptions(validTopics []string) (*proto2.U
 		Topics:     validTopics,
 		ClientID:   i.client.getID(),
 		OwnerToken: i.client.getOwnerToken(),
+		StateEpoch: i.client.getStateEpoch(),
 	})
 }
 
@@ -774,7 +641,7 @@ func buildUnsubAckReasons(
 		ack := rsp.Topics[validReasonIdx]
 		validReasonIdx++
 		if ack == -1 {
-			unsubAckContent.Reasons = append(unsubAckContent.Reasons, packets.UnsubackUnspecifiedError)
+			unsubAckContent.Reasons = append(unsubAckContent.Reasons, packets.UnsubackNoSubscriptionFound)
 			continue
 		}
 		unsubAckContent.Reasons = append(unsubAckContent.Reasons, byte(ack))
@@ -868,7 +735,8 @@ func (i *InnerHandler) restoreSharedSubscriptions(ctx context.Context) {
 
 	// 从 sub-center 读取当前客户端的全部订阅，再筛出共享订阅。
 	resp, err := i.client.component.subCenter.GetClientSubscriptions(ctx, &proto2.GetClientSubscriptionsRequest{
-		ClientID: i.client.getID(),
+		ClientID:   i.client.getID(),
+		StateEpoch: i.client.getStateEpoch(),
 	})
 	if err != nil {
 		logger.Logger.Warn().Err(err).Str("client", i.client.getID()).Msg("failed to get client subscriptions for restore")

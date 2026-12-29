@@ -69,8 +69,7 @@ func (p *overviewProvider) buildRaftGroups() []api.ClusterRaftGroupOverview {
 		return nil
 	}
 
-	descriptors := make([]raft2.ClusterDescriptor, 0, len(raft2.SystemClusterDescriptors()))
-	descriptors = append(descriptors, raft2.SystemClusterDescriptors()...)
+	descriptors := p.cluster.Descriptors()
 
 	raftGroups := make([]api.ClusterRaftGroupOverview, 0, len(descriptors))
 	for _, descriptor := range descriptors {
@@ -142,7 +141,7 @@ func (p *overviewProvider) buildDeliveryBacklog(ctx context.Context) api.Cluster
 	}
 
 	switch p.deliverySpec.QueueType {
-	case config.ClientDeliveryQueueTypeSingleNodeBadger:
+	case config.ClientDeliveryQueueTypeSingleNodeBadger, config.ClientDeliveryQueueTypeScylla:
 		if p.backlogStore == nil {
 			return unsupported("delivery queue store does not implement backlog summary")
 		}
@@ -160,8 +159,6 @@ func (p *overviewProvider) buildDeliveryBacklog(ctx context.Context) api.Cluster
 			PendingTasks:  summary.PendingTasks,
 			ActiveClients: summary.ActiveClients,
 		}
-	case config.ClientDeliveryQueueTypeScylla:
-		return unsupported("delivery queue type \"scylla\" backlog summary is not implemented")
 	default:
 		return unsupported(fmt.Sprintf("unsupported delivery queue type %q", p.deliverySpec.QueueType))
 	}

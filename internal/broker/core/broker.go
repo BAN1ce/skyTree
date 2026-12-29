@@ -8,7 +8,6 @@ import (
 	"sync/atomic"
 
 	"github.com/BAN1ce/skyTree/config"
-	"github.com/BAN1ce/skyTree/internal/broker/acl"
 	brokerclient "github.com/BAN1ce/skyTree/internal/broker/client"
 	"github.com/BAN1ce/skyTree/internal/broker/clientalive"
 	"github.com/BAN1ce/skyTree/internal/broker/delivery"
@@ -20,7 +19,6 @@ import (
 	"github.com/BAN1ce/skyTree/internal/broker/staterouter"
 	will_delay2 "github.com/BAN1ce/skyTree/internal/broker/willdelay"
 	"github.com/BAN1ce/skyTree/internal/facade"
-	"github.com/BAN1ce/skyTree/logger"
 	store "github.com/BAN1ce/skyTree/pkg/brokerapi/persistence"
 	brokerpublish "github.com/BAN1ce/skyTree/pkg/brokerapi/publish"
 	"github.com/BAN1ce/skyTree/pkg/brokerapi/session"
@@ -33,10 +31,16 @@ import (
 	"github.com/kataras/go-events"
 )
 
+// Observer 观察 Broker 内部客户端关闭事件。
+//
+// 该接口用于把运行时事件交给外部集成层，不能反向修改 Broker 的核心状态。
 type Observer interface {
 	OnClientClose(b Broker, c *brokerclient.Client)
 }
 
+// Handlers 聚合 MQTT 控制包在 broker 层的处理入口。
+//
+// 具体协议状态保存在 client 包，core 只通过这些 handler 串联包处理、插件和路由编排。
 type Handlers struct {
 	Connect     brokerHandler
 	Publish     brokerHandler
@@ -55,6 +59,10 @@ type brokerHandler interface {
 	Handle(broker *Broker, client *brokerclient.Client, rawPacket *packets.ControlPacket) (err error)
 }
 
+// Broker 是 MQTT broker 的运行时总编排对象。
+//
+// Broker 持有网络监听、状态中心、投递资源、插件、集群控制器和后台任务依赖。
+// 它不直接保存长期 session 或订阅状态；这些状态必须通过注入的 center/router 接口访问。
 type Broker struct {
 	runtime      brokerRuntimeState
 	network      brokerNetworkResources
@@ -100,6 +108,11 @@ type brokerDeliveryResources struct {
 	taskStore   delivery.TaskStore
 	cursorStore delivery.CursorStore
 	event       delivery_notify.ClientDeliveryEvent
+	publisher   brokerDeliveryPublisher
+}
+
+type brokerDeliveryPublisher interface {
+	Publish(ctx context.Context, msg *brokerpublish.Message) error
 }
 
 // brokerClientResources 保存在线 client 管理和 client 后台任务生命周期。
@@ -120,9 +133,8 @@ type brokerPublishResources struct {
 
 // brokerPluginResources 保存协议处理器、插件链和插件派生出的管理器。
 type brokerPluginResources struct {
-	handlers   *Handlers
-	hooks      *plugin.Plugins
-	aclManager *acl.Manager
+	handlers *Handlers
+	hooks    *plugin.Plugins
 }
 
 // brokerClusterResources 保存集群状态和 Raft 依赖。
@@ -138,6 +150,7 @@ type brokerConfigSet struct {
 	plugins  config.Plugins
 	cluster  config.Cluster
 	delivery config.DeliveryRunner
+	shutdown config.Shutdown
 }
 
 // brokerIntegrationResources 保存跨模块集成依赖。
@@ -164,6 +177,9 @@ type brokerSharedSubscriptionResources struct {
 	notifier sharedTaskNotifier
 }
 
+// sharedTaskNotifier 是 shared subscription 任务追加后的唤醒边界。
+//
+// 默认由 SharedSubscriptionManager 实现，测试可替换为 fake，避免 core 直接依赖具体 manager 行为。
 type sharedTaskNotifier interface {
 	NotifyTaskAppended(ctx context.Context, event shared_manager.TaskAppendedEvent) error
 }
@@ -194,6 +210,7 @@ func NewBroker(
 	pluginCfg config.Plugins,
 	clusterCfg config.Cluster,
 	deliveryCfg config.DeliveryRunner,
+	shutdownCfg config.Shutdown,
 	option ...Option,
 ) (*Broker, error) {
 	var (
@@ -203,6 +220,7 @@ func NewBroker(
 				plugins:  pluginCfg,
 				cluster:  clusterCfg,
 				delivery: deliveryCfg,
+				shutdown: config.ShutdownWithDefaults(shutdownCfg),
 			},
 			publish: brokerPublishResources{
 				pool: packetpool.NewPublish(),
@@ -218,7 +236,11 @@ func NewBroker(
 
 	var err error
 	b.network.server, err = server.NewServer(
-		b.config.broker.Listen,
+		server.Config{
+			Addresses:                      b.config.broker.Listen,
+			MaxConnections:                 b.config.broker.MaxConnections,
+			ConnectionEstablishmentTimeout: b.config.broker.ConnectionEstablishmentTimeout,
+		},
 		server.WithTLSFilesAndMTLS(
 			b.config.broker.TLS.CertFile,
 			b.config.broker.TLS.KeyFile,
@@ -226,6 +248,7 @@ func NewBroker(
 			b.config.broker.TLS.ReloadInterval,
 			b.config.broker.TLS.MTLSAuthMode,
 		),
+		server.WithCloseListenerWait(b.config.shutdown.BrokerListenerWait),
 	)
 	if err != nil {
 		return nil, err
@@ -247,49 +270,7 @@ func NewBroker(
 		b.publish.retry = b.publish.retryWorker
 	}
 
-	b.attachACLPlugin()
-
 	return b, nil
-}
-
-// attachACLPlugin 在 ACL 开关打开时挂载连接、订阅和发布阶段的权限校验插件。
-func (b *Broker) attachACLPlugin() {
-	if !b.config.plugins.ACL.Enabled {
-		return
-	}
-	if b.pluginSet.hooks == nil {
-		b.pluginSet.hooks = &plugin.Plugins{}
-	}
-	if b.state.keyStore == nil {
-		logger.Logger.Error().Msg("ACL enabled but keyStore is nil; ACL will fail closed")
-	}
-
-	aclCfg := b.config.plugins.ACL
-	mgr := acl.NewManager(acl.ManagerConfig{
-		Store:       b.state.keyStore,
-		KeyStoreKey: aclCfg.KeyStoreKey,
-		FilePath:    aclCfg.File,
-		DefaultDeny: aclCfg.DefaultDeny,
-	})
-	b.pluginSet.aclManager = mgr
-	aclPlugin := plugin.NewACLPluginWithManager(mgr)
-	if aclPlugin == nil {
-		logger.Logger.Error().Msg("failed to create ACL plugin")
-		return
-	}
-	b.pluginSet.hooks.OnReceivedConnect = append(b.pluginSet.hooks.OnReceivedConnect, aclPlugin.OnReceivedConnect)
-	b.pluginSet.hooks.OnSubscribe = append(b.pluginSet.hooks.OnSubscribe, aclPlugin.OnSubscribe)
-	b.pluginSet.hooks.OnReceivedPublish = append(b.pluginSet.hooks.OnReceivedPublish, aclPlugin.OnReceivedPublish)
-
-	logger.Logger.Info().Str("file", aclCfg.File).Str("keystore_key", aclCfg.KeyStoreKey).
-		Msg(fmt.Sprintf("ACL plugin enabled (default_deny=%t)", aclCfg.DefaultDeny))
-}
-
-func (b *Broker) ACLManager() *acl.Manager {
-	if b == nil {
-		return nil
-	}
-	return b.pluginSet.aclManager
 }
 
 func (b *Broker) SharedSubscriptionManager() *shared_manager.SharedSubscriptionManager {

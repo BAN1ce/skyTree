@@ -46,8 +46,8 @@ storage:
     # Use a dedicated path for local cluster runs to avoid conflicts with existing data.
     path: "./data/badger2_local"
 
-server:
-  port: 9527
+openapi:
+  addr: ":9527"
 
 cluster:
   enable: true

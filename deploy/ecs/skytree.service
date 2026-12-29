@@ -1,0 +1,23 @@
+[Unit]
+Description=SkyTree MQTT 5 Broker (standalone)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/skytree
+ExecStart=/opt/skytree/skytree -config /opt/skytree/config.yaml
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=90s
+LimitNOFILE=65535
+
+# Data and logs under /opt/skytree
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=skytree
+
+[Install]
+WantedBy=multi-user.target

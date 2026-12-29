@@ -1,6 +1,9 @@
 package raft
 
-import "fmt"
+import (
+	"fmt"
+	"github.com/lni/dragonboat/v3/config"
+)
 
 const (
 	ClusterNameSubCenter       = "sub_center"
@@ -90,6 +93,11 @@ func ClusterDescriptorByID(clusterID uint64) (ClusterDescriptor, bool) {
 			return descriptor, true
 		}
 	}
+	for _, d := range DeliveryDescriptors() {
+		if d.ClusterID == clusterID {
+			return d, true
+		}
+	}
 	return ClusterDescriptor{}, false
 }
 
@@ -107,4 +115,30 @@ func ClusterName(clusterID uint64) string {
 		return descriptor.Name
 	}
 	return fmt.Sprintf("cluster_%d", clusterID)
+}
+
+// DeliveryDescriptors are part of the v5 storage format. Changing the shard
+// count or order requires migrating the queue state, not just changing config.
+func DeliveryDescriptors() []ClusterDescriptor {
+	const count = 3
+	groups := make([]ClusterDescriptor, count)
+	for i := range groups {
+		groups[i] = ClusterDescriptor{ClusterID: uint64(10 + i), Name: fmt.Sprintf("delivery_%d", i), Kind: ClusterKindSystem, StateMachineOwner: "delivery", HealthCheck: HealthCheckEveryInterval, ShardCount: count, ShardID: i}
+	}
+	return groups
+}
+func (c *Cluster) Descriptors() []ClusterDescriptor {
+	groups := SystemClusterDescriptors()
+	if c != nil {
+		for _, d := range DeliveryDescriptors() {
+			c.state.Range(func(k, v any) bool {
+				if k.(config.Config).ClusterID == d.ClusterID {
+					groups = append(groups, d)
+					return false
+				}
+				return true
+			})
+		}
+	}
+	return groups
 }

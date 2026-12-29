@@ -45,6 +45,19 @@ type SharedSubscriptionStore interface {
 	QueryShareGroupTaskByMessageID(ctx context.Context, shareGroup string, messageID uuid.UUID, statuses []sharedsubscription.TaskStatus) (*sharedsubscription.ShareGroupTask, error)
 }
 
+// AssignedSharedSubscriptionStore 定义共享任务唯一成员绑定所需的严格存储接口。
+// 实现必须保证 claim 和 complete 各自在单个原子事务中同时更新 canonical 与索引；
+// 不允许通过旧的 processing timeout 或 rollback API 将 assigned 任务重新变为 pending。
+type AssignedSharedSubscriptionStore interface {
+	// ClaimShareGroupTask 仅在任务仍为 pending 时写入唯一 assignee 和最终投递参数。
+	// 返回的 bool 表示本次调用是否赢得 claim。
+	ClaimShareGroupTask(ctx context.Context, taskID uuid.UUID, shareGroup string, assignment sharedsubscription.TaskAssignment) (*sharedsubscription.ShareGroupTask, bool, error)
+	// ReadAssignedShareGroupTasks 返回需要向原 assignee 恢复入队的任务。
+	ReadAssignedShareGroupTasks(ctx context.Context, shareGroup string, limit int) ([]*sharedsubscription.ShareGroupTask, error)
+	// CompleteAssignedShareGroupTask 仅允许匹配的 assignee 完成 assigned 任务。
+	CompleteAssignedShareGroupTask(ctx context.Context, taskID uuid.UUID, shareGroup, clientID string) error
+}
+
 // CombinedSubscriptionStore supports both the client delivery pipeline and shared subscriptions.
 type CombinedSubscriptionStore interface {
 	ClientDeliveryStore

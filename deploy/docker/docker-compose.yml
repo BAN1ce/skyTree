@@ -1,0 +1,161 @@
+# Basic Docker Compose deployment of a 3-node SkyTree cluster.
+#
+#   Topology:
+#     haproxy (gateway)  ->  exposes 1883 (MQTT) and 9526 (Console + API) to host
+#     skytree-node1/2/3  ->  Raft cluster, internal ports 63001 (raft) / 8091 (grpc)
+#     scylla             ->  delivery queue + payload store (CQL 9042)
+#
+# Usage (from skyTree repo root):
+#   docker compose -f deploy/docker/docker-compose.yml up -d --build
+#
+# Access:
+#   MQTT:    mqtt://127.0.0.1:1883
+#   Console: http://127.0.0.1:9526/console   (admin / secret)
+#   API:     http://127.0.0.1:9526/api/v1/...
+
+x-skytree-common: &skytree-common
+  build:
+    context: ../..
+    dockerfile: deploy/docker/Dockerfile
+  image: skytree:compose-cluster
+  restart: unless-stopped
+  volumes:
+    - ./config/skytree.cluster.yaml:/app/config.yaml:ro
+  depends_on:
+    scylla-init:
+      condition: service_completed_successfully
+  networks:
+    - skytree
+  healthcheck:
+    test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:9526/health"]
+    interval: 15s
+    timeout: 10s
+    retries: 10
+    start_period: 20s
+
+services:
+  scylla:
+    image: scylladb/scylla:5.4
+    command:
+      - --developer-mode=1
+      - --overprovisioned
+      - "1"
+      - --smp
+      - "1"
+      - --memory
+      - 1G
+    volumes:
+      - scylla-data:/var/lib/scylla
+    ports:
+      - "127.0.0.1:9042:9042"
+    networks:
+      skytree:
+        ipv4_address: 172.28.0.10
+    healthcheck:
+      test: ["CMD-SHELL", "cqlsh -e 'DESCRIBE KEYSPACES' >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 30
+      start_period: 30s
+
+  # One-shot job: create the skytree keyspace once Scylla is ready.
+  scylla-init:
+    image: scylladb/scylla:5.4
+    depends_on:
+      scylla:
+        condition: service_healthy
+    entrypoint:
+      - /bin/bash
+      - -ec
+      - |
+        until cqlsh scylla 9042 -e 'DESCRIBE KEYSPACES' >/dev/null 2>&1; do
+          echo "waiting for scylla..."; sleep 2;
+        done
+        cqlsh scylla 9042 -e "CREATE KEYSPACE IF NOT EXISTS skytree WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1};"
+        echo "keyspace ready"
+    restart: "no"
+    networks:
+      - skytree
+
+  skytree-node1:
+    <<: *skytree-common
+    container_name: skytree-node1
+    hostname: skytree-node1
+    environment:
+      CLUSTER_LOCAL_NODE_ID: "1"
+      CLUSTER_LOCAL_NODE_ADDRESS: "172.28.0.11:63001"
+      CLUSTER_GRPC_ENDPOINT: "172.28.0.11:8091"
+    volumes:
+      - ./config/skytree.cluster.yaml:/app/config.yaml:ro
+      - skytree-node1-data:/app/data
+    networks:
+      skytree:
+        ipv4_address: 172.28.0.11
+
+  skytree-node2:
+    <<: *skytree-common
+    container_name: skytree-node2
+    hostname: skytree-node2
+    environment:
+      CLUSTER_LOCAL_NODE_ID: "2"
+      CLUSTER_LOCAL_NODE_ADDRESS: "172.28.0.12:63001"
+      CLUSTER_GRPC_ENDPOINT: "172.28.0.12:8091"
+    volumes:
+      - ./config/skytree.cluster.yaml:/app/config.yaml:ro
+      - skytree-node2-data:/app/data
+    networks:
+      skytree:
+        ipv4_address: 172.28.0.12
+
+  skytree-node3:
+    <<: *skytree-common
+    container_name: skytree-node3
+    hostname: skytree-node3
+    environment:
+      CLUSTER_LOCAL_NODE_ID: "3"
+      CLUSTER_LOCAL_NODE_ADDRESS: "172.28.0.13:63001"
+      CLUSTER_GRPC_ENDPOINT: "172.28.0.13:8091"
+    volumes:
+      - ./config/skytree.cluster.yaml:/app/config.yaml:ro
+      - skytree-node3-data:/app/data
+    networks:
+      skytree:
+        ipv4_address: 172.28.0.13
+
+  # Gateway: load-balances MQTT (1883) and the management platform (9526)
+  # across the three SkyTree nodes and is the only service exposed to the host.
+  haproxy:
+    image: haproxy:2.9
+    container_name: skytree-gateway
+    restart: unless-stopped
+    depends_on:
+      - skytree-node1
+      - skytree-node2
+      - skytree-node3
+    ports:
+      - "127.0.0.1:1883:1883"
+      - "127.0.0.1:9526:9526"
+    volumes:
+      - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    networks:
+      skytree:
+        ipv4_address: 172.28.0.20
+
+networks:
+  skytree:
+    driver: bridge
+    # Force an IPv4-only subnet. On dual-stack Docker hosts the Scylla
+    # entrypoint auto-detects both IPv6 and IPv4 addresses and passes both to
+    # scylla, which fails with "too many positional options".
+    # Static IPs keep Raft/gRPC on the compose subnet even if a host proxy
+    # (Fake-IP / TUN) hijacks DNS for stopped peer hostnames.
+    enable_ipv6: false
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
+
+volumes:
+  scylla-data:
+  skytree-node1-data:
+  skytree-node2-data:
+  skytree-node3-data:

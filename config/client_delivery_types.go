@@ -14,7 +14,6 @@ const (
 	// ClientDeliveryPayloadTypeSingleNodeBadger selects local Badger payload store.
 	ClientDeliveryPayloadTypeSingleNodeBadger = "single_node_badger"
 	// ClientDeliveryPayloadTypeScylla selects ScyllaDB/CQL payload store.
-	// It currently reuses the Cassandra-compatible implementation.
 	ClientDeliveryPayloadTypeScylla = "scylla"
 )
 

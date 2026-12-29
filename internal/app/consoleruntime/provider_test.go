@@ -23,7 +23,7 @@ func TestProviderSummaryAndClientList(t *testing.T) {
 
 	provider := NewProvider(Dependencies{
 		Config: config.AppConfig{
-			Server:  config.Server{Port: 9526},
+			OpenAPI: config.OpenAPI{Addr: ":9526"},
 			Storage: config.Store{Default: config.KeyStoreTypeBadger},
 		},
 		ClientManager: manager,
@@ -36,8 +36,8 @@ func TestProviderSummaryAndClientList(t *testing.T) {
 	if summary.OnlineClients != 2 {
 		t.Fatalf("expected two online clients, got %d", summary.OnlineClients)
 	}
-	if summary.ServerPort != 9526 {
-		t.Fatalf("expected server port 9526, got %d", summary.ServerPort)
+	if summary.OpenAPIAddr != ":9526" {
+		t.Fatalf("expected openapi addr :9526, got %q", summary.OpenAPIAddr)
 	}
 
 	clients, err := provider.ListClients(context.Background(), api.ConsoleClientQuery{Limit: 10})

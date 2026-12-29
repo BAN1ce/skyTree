@@ -1,71 +1,52 @@
 package plugin
 
-import (
-	"context"
+import "github.com/BAN1ce/skyTree/pkg/extension"
 
-	packets "github.com/BAN1ce/skyTree/pkg/mqtt5"
-)
+type OnReceivedConnect = extension.OnReceivedConnect
+type OnSendConnAck = extension.OnSendConnAck
+type OnReceivedDisconnect = extension.OnReceivedDisconnect
 
-// 插件函数类型定义
+type OnSubscribe = extension.OnSubscribe
+type OnSendSubAck = extension.OnSendSubAck
+type OnUnsubscribe = extension.OnUnsubscribe
+type OnSendUnsubAck = extension.OnSendUnsubAck
 
-// 连接相关插件
-type OnReceivedConnect func(ctx context.Context, clientID string, connect *packets.Connect) error
-type OnSendConnAck func(ctx context.Context, clientID string, connAck *packets.ConnAck) error
-type OnReceivedDisconnect func(ctx context.Context, clientID string, disconnect *packets.Disconnect) error
+type OnReceivedPublish = extension.OnReceivedPublish
+type OnSendPublish = extension.OnSendPublish
 
-// 订阅相关插件
-type OnSubscribe func(ctx context.Context, clientID string, subscribe *packets.Subscribe) error
-type OnSendSubAck func(ctx context.Context, clientID string, subAck *packets.Suback) error
-type OnUnsubscribe func(ctx context.Context, clientID string, unsubscribe *packets.Unsubscribe) error
-type OnSendUnsubAck func(ctx context.Context, clientID string, unsubAck *packets.Unsuback) error
+type OnReceivedPubAck = extension.OnReceivedPubAck
+type OnSendPubAck = extension.OnSendPubAck
+type OnReceivedPubRel = extension.OnReceivedPubRel
+type OnSendPubRel = extension.OnSendPubRel
+type OnReceivedPubRec = extension.OnReceivedPubRec
+type OnSendPubRec = extension.OnSendPubRec
+type OnReceivedPubComp = extension.OnReceivedPubComp
+type OnSendPubComp = extension.OnSendPubComp
 
-// 发布相关插件
-type OnReceivedPublish func(ctx context.Context, clientID string, publish *packets.Publish) error
-type OnSendPublish func(ctx context.Context, clientID string, publish *packets.Publish) error
+type OnReceivedPingReq = extension.OnReceivedPingReq
+type OnSendPingResp = extension.OnSendPingResp
 
-// QoS确认相关插件
-type OnReceivedPubAck func(ctx context.Context, clientID string, pubAck *packets.Puback) error
-type OnSendPubAck func(ctx context.Context, clientID string, pubAck *packets.Puback) error
-type OnReceivedPubRel func(ctx context.Context, clientID string, pubRel *packets.Pubrel) error
-type OnSendPubRel func(ctx context.Context, clientID string, pubRel *packets.Pubrel) error
-type OnReceivedPubRec func(ctx context.Context, clientID string, pubRec *packets.Pubrec) error
-type OnSendPubRec func(ctx context.Context, clientID string, pubRec *packets.Pubrec) error
-type OnReceivedPubComp func(ctx context.Context, clientID string, pubComp *packets.Pubcomp) error
-type OnSendPubComp func(ctx context.Context, clientID string, pubComp *packets.Pubcomp) error
+type OnReceivedAuth = extension.OnReceivedAuth
+type OnSendAuth = extension.OnSendAuth
 
-// 心跳相关插件
-type OnReceivedPingReq func(ctx context.Context, clientID string, pingReq *packets.Pingreq) error
-type OnSendPingResp func(ctx context.Context, clientID string, pingResp *packets.Pingresp) error
+type OnClientOnline = extension.OnClientOnline
+type OnClientOffline = extension.OnClientOffline
+type OnClientError = extension.OnClientError
 
-// AUTH相关插件
-type OnReceivedAuth func(ctx context.Context, clientID string, auth *packets.Auth) (*packets.Auth, error)
-type OnSendAuth func(ctx context.Context, clientID string, auth *packets.Auth) error
-
-// 客户端状态插件
-type OnClientOnline func(clientID string)
-type OnClientOffline func(clientID string)
-
-// 错误处理插件
-type OnClientError func(ctx context.Context, clientID string, err error) error
-
-// 插件结构体定义
+// PacketPlugin aggregates MQTT packet-level hooks.
 type PacketPlugin struct {
-	// 连接相关
 	OnReceivedConnect    []OnReceivedConnect
 	OnSendConnAck        []OnSendConnAck
 	OnReceivedDisconnect []OnReceivedDisconnect
 
-	// 订阅相关
 	OnSubscribe    []OnSubscribe
 	OnSendSubAck   []OnSendSubAck
 	OnUnsubscribe  []OnUnsubscribe
 	OnSendUnsubAck []OnSendUnsubAck
 
-	// 发布相关
 	OnReceivedPublish []OnReceivedPublish
 	OnSendPublish     []OnSendPublish
 
-	// QoS确认相关
 	OnReceivedPubAck  []OnReceivedPubAck
 	OnSendPubAck      []OnSendPubAck
 	OnReceivedPubRel  []OnReceivedPubRel
@@ -75,22 +56,59 @@ type PacketPlugin struct {
 	OnReceivedPubComp []OnReceivedPubComp
 	OnSendPubComp     []OnSendPubComp
 
-	// 心跳相关
 	OnReceivedPingReq []OnReceivedPingReq
 	OnSendPingResp    []OnSendPingResp
 
-	// AUTH相关
 	OnReceivedAuth []OnReceivedAuth
 	OnSendAuth     []OnSendAuth
 }
 
+// ClientPlugin aggregates client lifecycle hooks.
 type ClientPlugin struct {
 	OnClientOnline  []OnClientOnline
 	OnClientOffline []OnClientOffline
 	OnClientError   []OnClientError
 }
 
+// Plugins is the broker runtime plugin collection.
 type Plugins struct {
 	PacketPlugin
 	ClientPlugin
+}
+
+// FromHooks copies public hook registrations into the internal plugin type.
+func FromHooks(h *extension.Hooks) *Plugins {
+	if h == nil {
+		return nil
+	}
+	return &Plugins{
+		PacketPlugin: PacketPlugin{
+			OnReceivedConnect:    append([]OnReceivedConnect(nil), h.OnReceivedConnect...),
+			OnSendConnAck:        append([]OnSendConnAck(nil), h.OnSendConnAck...),
+			OnReceivedDisconnect: append([]OnReceivedDisconnect(nil), h.OnReceivedDisconnect...),
+			OnSubscribe:          append([]OnSubscribe(nil), h.OnSubscribe...),
+			OnSendSubAck:         append([]OnSendSubAck(nil), h.OnSendSubAck...),
+			OnUnsubscribe:        append([]OnUnsubscribe(nil), h.OnUnsubscribe...),
+			OnSendUnsubAck:       append([]OnSendUnsubAck(nil), h.OnSendUnsubAck...),
+			OnReceivedPublish:    append([]OnReceivedPublish(nil), h.OnReceivedPublish...),
+			OnSendPublish:        append([]OnSendPublish(nil), h.OnSendPublish...),
+			OnReceivedPubAck:     append([]OnReceivedPubAck(nil), h.OnReceivedPubAck...),
+			OnSendPubAck:         append([]OnSendPubAck(nil), h.OnSendPubAck...),
+			OnReceivedPubRel:     append([]OnReceivedPubRel(nil), h.OnReceivedPubRel...),
+			OnSendPubRel:         append([]OnSendPubRel(nil), h.OnSendPubRel...),
+			OnReceivedPubRec:     append([]OnReceivedPubRec(nil), h.OnReceivedPubRec...),
+			OnSendPubRec:         append([]OnSendPubRec(nil), h.OnSendPubRec...),
+			OnReceivedPubComp:    append([]OnReceivedPubComp(nil), h.OnReceivedPubComp...),
+			OnSendPubComp:        append([]OnSendPubComp(nil), h.OnSendPubComp...),
+			OnReceivedPingReq:    append([]OnReceivedPingReq(nil), h.OnReceivedPingReq...),
+			OnSendPingResp:       append([]OnSendPingResp(nil), h.OnSendPingResp...),
+			OnReceivedAuth:       append([]OnReceivedAuth(nil), h.OnReceivedAuth...),
+			OnSendAuth:           append([]OnSendAuth(nil), h.OnSendAuth...),
+		},
+		ClientPlugin: ClientPlugin{
+			OnClientOnline:  append([]OnClientOnline(nil), h.OnClientOnline...),
+			OnClientOffline: append([]OnClientOffline(nil), h.OnClientOffline...),
+			OnClientError:   append([]OnClientError(nil), h.OnClientError...),
+		},
+	}
 }

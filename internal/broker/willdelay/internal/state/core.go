@@ -10,21 +10,22 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Core owns the in-memory will-delay task state and expiration index.
+// Core 维护 will delay 的内存任务状态和到期索引。
+//
+// 它是 memory、WAL 状态机和 Raft 状态机共享的领域核心，负责按 owner token 区分同 ClientID 的新旧任务。
 type Core struct {
 	mux sync.RWMutex
 
-	// Scheduler index for querying due tasks without scanning all task state.
+	// dueTasks 是按触发时间排序的调度索引，用于避免扫描全部任务。
 	dueTasks *indexedheap.Queue[string, *proto_will_delay.WillDelayTask]
 
-	// Persistent task state. The key is ClientID or ClientID+OwnerToken so stale owners cannot
-	// overwrite newer will-delay tasks for the same client.
+	// tasks 是可快照的任务状态；key 包含 ClientID 和可选 OwnerToken，避免旧 owner 覆盖新任务。
 	tasks map[string]*proto_will_delay.WillDelayTask
 }
 
 const willDelayTaskKeySeparator = "\x00"
 
-// NewCore creates a Core with an empty runtime scheduler.
+// NewCore 创建空的 will delay 状态核心。
 func NewCore(interval time.Duration, slotNum int) *Core {
 	_, _ = interval, slotNum
 	c := &Core{
@@ -34,7 +35,7 @@ func NewCore(interval time.Duration, slotNum int) *Core {
 	return c
 }
 
-// AddTask adds or replaces a will-delay task for the same client owner.
+// AddTask 新增或替换同一 client owner 的 will delay 任务。
 func (c *Core) AddTask(task *proto_will_delay.WillDelayTask) error {
 	c.mux.Lock()
 	defer c.mux.Unlock()
@@ -51,7 +52,21 @@ func (c *Core) AddTask(task *proto_will_delay.WillDelayTask) error {
 	return nil
 }
 
-// DeleteTask deletes all will-delay tasks for a client.
+// HasTaskQuery 只在本地 Raft Lookup 传递，不写入日志或快照。
+type HasTaskQuery struct{ ClientID string }
+
+func (c *Core) HasTask(clientID string) bool {
+	c.mux.RLock()
+	defer c.mux.RUnlock()
+	for _, task := range c.tasks {
+		if task.GetClientID() == clientID {
+			return true
+		}
+	}
+	return false
+}
+
+// DeleteTask 删除某个 clientID 下的全部 will delay 任务。
 func (c *Core) DeleteTask(clientID string) {
 	c.mux.Lock()
 	defer c.mux.Unlock()
@@ -64,7 +79,7 @@ func (c *Core) DeleteTask(clientID string) {
 	}
 }
 
-// DeleteTaskByOwner deletes one owner-token variant without touching newer owners.
+// DeleteTaskByOwner 只删除指定 owner token 对应的任务，不影响同 ClientID 的新 owner。
 func (c *Core) DeleteTaskByOwner(clientID, ownerToken string) {
 	c.mux.Lock()
 	defer c.mux.Unlock()
@@ -81,7 +96,7 @@ func (c *Core) DeleteTaskByOwner(clientID, ownerToken string) {
 	c.deleteTaskKeyUnsafe(taskKeyFromParts(clientID, ownerToken))
 }
 
-// deleteTaskKeyUnsafe deletes a task by state key. The caller must hold c.mux.
+// deleteTaskKeyUnsafe 按内部 key 删除任务；调用方必须已持有 c.mux。
 func (c *Core) deleteTaskKeyUnsafe(key string) {
 	delete(c.tasks, key)
 	c.dueTasks.Remove(key)

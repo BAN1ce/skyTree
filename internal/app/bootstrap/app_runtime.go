@@ -6,6 +6,7 @@ import (
 	"github.com/BAN1ce/skyTree/internal/app/brokerruntime"
 	"github.com/BAN1ce/skyTree/internal/app/clusterruntime"
 	"github.com/BAN1ce/skyTree/internal/app/lifecycle"
+	"github.com/BAN1ce/skyTree/internal/app/probestate"
 	"github.com/BAN1ce/skyTree/internal/app/serverruntime"
 	"github.com/BAN1ce/skyTree/internal/app/statecenter"
 	"github.com/BAN1ce/skyTree/internal/app/storeruntime"
@@ -27,6 +28,7 @@ type AppRuntime struct {
 	Servers      *serverruntime.Runtime
 
 	HealthChecker *inner_cluster.HealthChecker
+	ProbeState    *probestate.State
 	Runner        *lifecycle.Runner
 	resources     []io.Closer
 }

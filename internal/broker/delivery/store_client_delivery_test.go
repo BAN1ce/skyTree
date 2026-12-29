@@ -8,6 +8,7 @@ import (
 	"github.com/BAN1ce/skyTree/pkg/brokerapi/message/serializer"
 	store "github.com/BAN1ce/skyTree/pkg/brokerapi/persistence"
 	packets "github.com/BAN1ce/skyTree/pkg/mqtt5"
+	"github.com/BAN1ce/skyTree/proto/proto_session"
 	"github.com/google/uuid"
 )
 
@@ -67,19 +68,19 @@ func TestSavePublishMessageGeneratesIDWhenNotProvided(t *testing.T) {
 	}
 }
 
-func TestAppendClientTaskReportsWhetherTaskWasInserted(t *testing.T) {
-	recording := &recordingClientDeliveryStore{appendInserted: false}
+func TestAppendClientTaskReportsExplicitAppendStatus(t *testing.T) {
+	recording := &recordingClientDeliveryStore{appendStatus: store.DeliveryAppendDuplicate}
 	taskStore, err := NewClientDeliveryTaskStore(recording)
 	if err != nil {
 		t.Fatalf("new task store: %v", err)
 	}
 
-	taskID, inserted, err := taskStore.AppendClientTask(
+	taskID, status, err := taskStore.AppendClientTask(
 		context.Background(),
 		time.Unix(3, 0),
 		"client-a",
 		uuid.MustParse("00000000-0000-0000-0000-000000000701"),
-		ClientPlan{DeliveryQoS: 1},
+		ClientPlan{StateEpoch: 19, DeliveryQoS: 1},
 	)
 	if err != nil {
 		t.Fatalf("AppendClientTask error: %v", err)
@@ -87,8 +88,11 @@ func TestAppendClientTaskReportsWhetherTaskWasInserted(t *testing.T) {
 	if taskID == uuid.Nil {
 		t.Fatal("expected generated taskID")
 	}
-	if inserted {
-		t.Fatal("expected duplicate append to be reported as not inserted")
+	if status != store.DeliveryAppendDuplicate {
+		t.Fatalf("append status = %v, want duplicate", status)
+	}
+	if len(recording.tasks) != 1 || recording.tasks[0].StateEpoch != 19 {
+		t.Fatalf("persisted StateEpoch = %d, want 19", recording.tasks[0].StateEpoch)
 	}
 }
 
@@ -191,9 +195,9 @@ func cloneTestPublish(p *packets.Publish) *packets.Publish {
 }
 
 type recordingClientDeliveryStore struct {
-	payloads       []store.MessagePayloadRecord
-	tasks          []store.DeliveryTask
-	appendInserted bool
+	payloads     []store.MessagePayloadRecord
+	tasks        []store.DeliveryTask
+	appendStatus store.DeliveryAppendStatus
 }
 
 func (s *recordingClientDeliveryStore) EnsureDeliverySchema(context.Context) error {
@@ -209,20 +213,32 @@ func (s *recordingClientDeliveryStore) LoadMessagePayload(context.Context, uuid.
 	return nil, store.ErrMessagePayloadNotFound
 }
 
-func (s *recordingClientDeliveryStore) AppendDeliveryTask(_ context.Context, task store.DeliveryTask) (bool, error) {
+func (s *recordingClientDeliveryStore) AppendDeliveryTask(
+	_ context.Context,
+	task store.DeliveryTask,
+) (store.DeliveryAppendStatus, error) {
 	s.tasks = append(s.tasks, task)
-	return s.appendInserted, nil
+	return s.appendStatus, nil
 }
 
-func (s *recordingClientDeliveryStore) ReadDeliveryTasks(context.Context, string, time.Time, uuid.UUID, int) ([]*store.DeliveryTask, error) {
+func (s *recordingClientDeliveryStore) ReadDeliveryTasks(
+	context.Context,
+	store.DeliveryReadRequest,
+) ([]*store.DeliveryTask, error) {
 	return nil, nil
 }
 
-func (s *recordingClientDeliveryStore) AdvanceDeliveryCursor(context.Context, store.DeliveryCursor) (bool, error) {
+func (s *recordingClientDeliveryStore) AdvanceDeliveryCursor(
+	context.Context,
+	store.DeliveryCursor,
+) (bool, error) {
 	return true, nil
 }
 
-func (s *recordingClientDeliveryStore) ReadDeliveryCursor(context.Context, string) (*store.DeliveryCursor, error) {
+func (s *recordingClientDeliveryStore) ReadDeliveryCursor(
+	context.Context,
+	store.DeliveryCursorReadRequest,
+) (*store.DeliveryCursor, error) {
 	return nil, nil
 }
 
@@ -230,8 +246,11 @@ func (s *recordingClientDeliveryStore) ResetClientDeliveryState(context.Context,
 	return nil
 }
 
-func (s *recordingClientDeliveryStore) DeliveryTaskExists(context.Context, string, uuid.UUID) (bool, error) {
-	return false, nil
+func (s *recordingClientDeliveryStore) ApplyClientStateTransition(
+	context.Context,
+	*proto_session.ClientStateTransition,
+) (store.ClientStateTransitionApplyStatus, error) {
+	return store.ClientStateTransitionApplied, nil
 }
 
 var _ store.ClientDeliveryStore = (*recordingClientDeliveryStore)(nil)

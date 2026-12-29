@@ -11,18 +11,19 @@ import (
 	"github.com/BAN1ce/skyTree/proto/proto_topic"
 )
 
-// Router implementation backed by SubCenter GetAllMatchClientV2.
-
+// SubCenterRouter 使用 SubCenter 的一致匹配快照生成投递计划。
 type SubCenterRouter struct {
 	subCenter subscription.Center
 }
 
 var jsonMarshal = json.Marshal
 
+// NewSubCenterRouter 构造基于 SubCenter 的路由器。
 func NewSubCenterRouter(sc subscription.Center) *SubCenterRouter {
 	return &SubCenterRouter{subCenter: sc}
 }
 
+// Route 把匹配结果中的 StateEpoch 原样写入 ClientPlan，供投递队列执行 epoch fence。
 func (r *SubCenterRouter) Route(ctx context.Context, publish *packets.Publish, publisherClientID string) (*RouteResult, error) {
 	if publish == nil {
 		return &RouteResult{}, nil
@@ -172,6 +173,7 @@ func buildClientPlan(cm *proto_topic.ClientMatch, publish *packets.Publish, norm
 	}
 	return ClientPlan{
 		ClientID:            cm.GetClientID(),
+		StateEpoch:          cm.GetStateEpoch(),
 		DeliveryQoS:         effQoS,
 		SubscriptionIDsJSON: string(b),
 		WinnerNoLocal:       winner.noLocal,

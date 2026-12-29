@@ -6,9 +6,13 @@
 # - etc/examples/config.cluster.example.yaml
 # - etc/examples/config.stress.example.yaml
 
-# 服务器配置
-server:
-  port: 9526                    # API 服务端口
+# OpenAPI / Console / health / metrics HTTP 服务配置
+openapi:
+  enabled: true                  # 是否启动 HTTP OpenAPI / Console / health / metrics 服务
+  addr: ":9526"                  # API 监听地址
+  observability:
+    metrics_enabled: true        # 是否暴露 /metrics；生产环境需配合鉴权或网络策略
+    pprof_enabled: false         # 是否暴露 /debug/pprof；生产/beta profile 禁止开启
   tls:
     enabled: false              # 是否启用 HTTPS（API）
     cert_file: ""               # 服务端证书（PEM）
@@ -27,6 +31,8 @@ broker:
   listeners:                       # 监听地址列表
     - "tcp://localhost:1883"    # TCP 监听
     - "tls://localhost:8883"    # MQTT over TLS (mqtts)
+  connection_establishment_timeout: "30s" # CONNECT/增强认证完成前的绝对读取时限
+  max_connections: 50000        # 所有 TCP/TLS/WS/WSS 原始连接的进程级总上限
   # Local single-node persistence for broker state centers.
   local_state:
     data_dir: "./data/single"
@@ -106,6 +112,9 @@ storage:
     timeout: "3s"
     connect_timeout: "3s"
     num_conns: 2
+    raft_queue: false  # All nodes, fresh v5 keyspace and matching Raft data only.
+    inline_qos1: false  # Enable only after all cluster members support inline tasks.
+    conditional_write_limit: 0  # Per-node Scylla LWT budget. Zero follows num_conns.
     auto_create_table: true
 
 # Delivery runner configuration (client-centric delivery pipeline)
@@ -165,17 +174,36 @@ plugins:
   # 认证插件配置
   auth:
     enabled: false              # 是否启用认证插件，默认禁用
+    allow_anonymous: false      # enabled=true 时默认拒绝匿名 CONNECT
+    users_file: ""              # enabled=true 时多选一：静态用户文件
+    connect_http_endpoint: ""   # enabled=true 时多选一：通用 CONNECT HTTP 校验端点（响应 {"allowed": bool}）
+    connect_grpc_endpoint: ""   # enabled=true 时多选一：CONNECT gRPC 校验端点
+    packet:                     # MQTT5 AUTH 报文处理（原 auth.auth）
+      enabled: false
+      http_endpoint: ""
+      grpc_endpoint: ""
+      timeout: 5
 
-  # ACL 插件配置
+  # ACL 兼容配置段。基础 skyTree 不再从这里加载 ACL 规则；需要 topic 鉴权时，
+  # 通过 pkg/skytree 注入 ACLProvider。
   acl:
-    enabled: false              # 是否启用 ACL
-    file: ""                    # ACL 规则文件路径；存在则优先使用（不读 keystore）
-    keystore_key: "acl:rules"   # ACL 规则在 keystore 中的 key（Badger/Redis 等）
-    default_deny: true          # 默认拒绝（更安全）
-    reload_interval: "0s"       # 规则热加载间隔（>0 启用；后续实现）
-    admin_username: ""          # ACL 管理 API Basic Auth 用户名（空=禁用管理路由）
-    admin_password: ""          # ACL 管理 API Basic Auth 密码（空=禁用管理路由）
-  
+    enabled: false
+
+  # $SYS 客户端生命周期事件发布（通用 broker 能力，无业务语义）。
+  # 启用后，broker 在客户端上线/下线时向以下保留主题发布事件，供外部订阅者消费：
+  #   $SYS/brokers/{node}/clients/{clientID}/connected
+  #   $SYS/brokers/{node}/clients/{clientID}/disconnected
+  # 普通设备订阅 #/+ 不会收到 $SYS（根通配排除）。订阅 $SYS/# 需要由
+  # 注入的 ACLProvider 显式授权；没有 ACLProvider 时会被预检拒绝。
+  sys_topic:
+    enabled: false              # 总开关，默认关闭（零开销）
+    node_name: ""               # 写入主题的 {node}；空=回退到集群 LocalNodeID 或 "single"
+    qos: 1                      # 事件发布 QoS（0/1/2），默认 1（至少一次）
+    queue_size: 10000           # 异步有界队列容量，满时丢弃并计数
+    publish_timeout_ms: 200     # 单次发布超时（毫秒）
+    emit_connected: true        # 是否发布上线事件
+    emit_disconnected: true     # 是否发布下线事件
+
   # 自定义插件配置
   custom:
     - name: "custom_plugin_1"   # 插件名称

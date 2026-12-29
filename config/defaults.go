@@ -4,6 +4,7 @@ import "time"
 
 func DefaultAppConfig() AppConfig {
 	return AppConfig{
+		OpenAPI:  DefaultOpenAPIConfig(),
 		Server:   DefaultServerConfig(),
 		Broker:   DefaultBrokerConfig(),
 		Storage:  DefaultStoreConfig(),
@@ -17,27 +18,40 @@ func DefaultAppConfig() AppConfig {
 
 func DefaultServerConfig() Server {
 	return Server{
-		Port: 9526,
-		TLS:  DefaultTLSConfig(),
+		Shutdown: DefaultShutdownConfig(),
+	}
+}
+
+func DefaultOpenAPIConfig() OpenAPI {
+	return OpenAPI{
+		Enabled: true,
+		Addr:    ":9526",
+		TLS:     DefaultTLSConfig(),
+		Observability: Observability{
+			MetricsEnabled: true,
+			PprofEnabled:   false,
+		},
 	}
 }
 
 func DefaultBrokerConfig() Broker {
 	return Broker{
-		Listen:                []string{"tcp://localhost:1883"},
-		TLS:                   DefaultTLSConfig(),
-		ConnectAckProperty:    DefaultConnectAckProperty(),
-		LocalState:            DefaultLocalStateConfig(),
-		NoSubTopicResponse:    0,
-		KeepAlive:             180,
-		KeepAliveScanInterval: time.Second,
-		BatchReadSize:         200,
-		MessageRetry:          DefaultMessageRetryConfig(),
-		StoreQoS0:             true,
-		ClientRateLimit:       DefaultClientRateLimitConfig(),
-		Retain:                DefaultRetainConfig(),
-		Limits:                DefaultBrokerLimits(),
-		ACL:                   DefaultBrokerACLConfig(),
+		Listen:                         []string{"tcp://localhost:1883"},
+		ConnectionEstablishmentTimeout: 30 * time.Second,
+		MaxConnections:                 50000,
+		TLS:                            DefaultTLSConfig(),
+		ConnectAckProperty:             DefaultConnectAckProperty(),
+		LocalState:                     DefaultLocalStateConfig(),
+		NoSubTopicResponse:             0,
+		KeepAlive:                      180,
+		KeepAliveScanInterval:          time.Second,
+		BatchReadSize:                  200,
+		MessageRetry:                   DefaultMessageRetryConfig(),
+		StoreQoS0:                      true,
+		ClientRateLimit:                DefaultClientRateLimitConfig(),
+		Retain:                         DefaultRetainConfig(),
+		Limits:                         DefaultBrokerLimits(),
+		ACL:                            DefaultBrokerACLConfig(),
 	}
 }
 
@@ -88,10 +102,10 @@ func DefaultClusterConfig() Cluster {
 			TLS:           DefaultTLSConfig(),
 		},
 		HealthCheck: HealthCheck{
-			Enabled:    false,
-			Interval:   0,
-			Timeout:    0,
-			MaxRetries: 0,
+			Enabled:    true,
+			Interval:   30 * time.Second,
+			Timeout:    5 * time.Second,
+			MaxRetries: 3,
 		},
 	}
 }

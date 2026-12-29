@@ -2,8 +2,8 @@
 # 针对100万客户端和200万topic优化
 
 # 服务器配置
-server:
-  port: 9526
+openapi:
+  addr: ":9526"
 
 # MQTT 代理配置 - 大规模优化
 broker:

@@ -19,12 +19,15 @@ import (
 )
 
 const (
-	defaultBatchSize         = 100
-	defaultProcessingTimeout = 30 * time.Second
-	defaultWakeInterval      = 5 * time.Second
+	defaultBatchSize    = 100
+	defaultWakeInterval = 5 * time.Second
 )
 
-// SharedSubscriptionConsumer consumes messages from shared subscription queue and distributes to clients
+// SharedSubscriptionConsumer 消费单个 share group 的共享订阅任务。
+//
+// 它负责读取 pending task、选择在线成员、原子持久化唯一 assignee、写入目标 client delivery task，
+// 严格完成共享任务并唤醒目标 runner。assigned 后不再执行 selector；崩溃恢复只能向原成员重试。
+// 具体候选选择和订阅选项计算由 domain.SharedDeliveryStrategy 提供。
 type SharedSubscriptionConsumer struct {
 	shareGroup    string
 	topicFilter   string
@@ -53,12 +56,14 @@ type SharedSubscriptionConsumer struct {
 	mu                  sync.RWMutex
 }
 
-// NewSharedSubscriptionConsumer creates a new shared subscription consumer
-// ClientManagerInterface defines the interface for client manager
+// ClientManagerInterface 是 consumer 判断本地 client 是否在线的最小依赖。
 type ClientManagerInterface interface {
 	ReadClient(id string) (interface{}, bool)
 }
 
+// NewSharedSubscriptionConsumer 创建共享订阅 consumer。
+//
+// 当 strategy 或 rollbackSvc 为空时会创建默认实现，便于单测和单节点运行时最小装配。
 func NewSharedSubscriptionConsumer(
 	shareGroup string,
 	topicFilter string,
@@ -98,7 +103,7 @@ func NewSharedSubscriptionConsumer(
 	}
 }
 
-// Run starts the consumer loop and binds it to the provided lifecycle context.
+// Run 启动 consumer 循环，并绑定到传入的生命周期上下文。
 func (c *SharedSubscriptionConsumer) Run(ctx context.Context) {
 	if c == nil {
 		return
@@ -117,11 +122,10 @@ func (c *SharedSubscriptionConsumer) Run(ctx context.Context) {
 	c.ctx = runCtx
 	c.cancel = cancel
 	c.running = true
-	c.wg.Add(2)
+	c.wg.Add(1)
 	c.runMu.Unlock()
 
 	go c.run()
-	go c.scanTimeoutTasks()
 }
 
 // Stop stops the consumer
@@ -189,7 +193,15 @@ func (c *SharedSubscriptionConsumer) loadCursor() {
 	}
 }
 
+// processTasks 先恢复 assigned 任务，再按游标消费 pending 任务。
+//
+// 恢复阶段优先执行，确保“client delivery 已写入但 complete 失败”的任务继续向原成员
+// 收敛。任一任务失败时立即停止本轮且不推进游标，避免跳过尚未安全完成的任务。
 func (c *SharedSubscriptionConsumer) processTasks() {
+	if err := c.processAssignedTasks(); err != nil {
+		logger.Logger.Warn().Err(err).Str("shareGroup", c.shareGroup).Msg("failed to recover assigned shared tasks")
+		return
+	}
 	c.mu.RLock()
 	lastTS := c.lastProcessedTS
 	lastTaskID := c.lastProcessedTaskID
@@ -212,8 +224,7 @@ func (c *SharedSubscriptionConsumer) processTasks() {
 
 		if err := c.processTaskAt(task, i); err != nil {
 			logger.Logger.Warn().Err(err).Str("shareGroup", c.shareGroup).Str("taskID", task.TaskID.String()).Msg("failed to process task")
-			// Continue processing other tasks
-			continue
+			return
 		}
 
 		// Update cursor
@@ -237,18 +248,6 @@ func (c *SharedSubscriptionConsumer) processTask(task *shared.ShareGroupTask) er
 }
 
 func (c *SharedSubscriptionConsumer) processTaskAt(task *shared.ShareGroupTask, taskOffset int) error {
-	// Atomically update status: pending -> processing
-	updated, err := c.store.AtomicUpdateTaskStatus(c.ctx, task.TaskID, c.shareGroup,
-		shared.TaskStatusPending,
-		shared.TaskStatusProcessing)
-	if err != nil {
-		return fmt.Errorf("failed to update task status: %w", err)
-	}
-	if !updated {
-		// Task was already processed by another consumer
-		return nil
-	}
-
 	// Get online clients
 	onlineClients, err := c.sharedStrategy().OnlineCandidates(c.ctx, domain.AssignTaskCommand{
 		ShareGroup:      c.shareGroup,
@@ -258,82 +257,109 @@ func (c *SharedSubscriptionConsumer) processTaskAt(task *shared.ShareGroupTask, 
 		Task:            task,
 	})
 	if err != nil {
-		_, _ = c.store.AtomicUpdateTaskStatus(c.ctx, task.TaskID, c.shareGroup,
-			shared.TaskStatusProcessing,
-			shared.TaskStatusPending)
 		return fmt.Errorf("failed to get online clients: %w", err)
 	}
 
 	if len(onlineClients) == 0 {
-		_, _ = c.store.AtomicUpdateTaskStatus(c.ctx, task.TaskID, c.shareGroup,
-			shared.TaskStatusProcessing,
-			shared.TaskStatusPending)
 		return fmt.Errorf("no online clients available")
 	}
 
 	if err := c.assignTaskToWakeableClient(task, onlineClients, taskOffset); err != nil {
-		_, _ = c.store.AtomicUpdateTaskStatus(c.ctx, task.TaskID, c.shareGroup,
-			shared.TaskStatusProcessing,
-			shared.TaskStatusPending)
 		return err
 	}
 
 	return nil
 }
 
+// assignTaskToWakeableClient 从有序候选中解析最终投递方案并竞争唯一 claim。
+// 只有 applied=true 的 consumer 才获得向 client delivery 写入的权限；竞争失败表示
+// 其他 consumer 已经持久绑定任务，本调用直接结束且不执行任何副作用。
 func (c *SharedSubscriptionConsumer) assignTaskToWakeableClient(
 	task *shared.ShareGroupTask,
 	candidates []*domain.OnlineShareGroupMember,
 	taskOffset int,
 ) error {
 	remaining := orderSharedCandidates(candidates, taskOffset)
-	var lastWakeErr error
 	for len(remaining) > 0 {
 		selected, resolved, ok := c.selectClientForTask(task, remaining, 0)
 		if !ok {
 			break
 		}
-
-		plan := delivery.ClientPlan{
-			ClientID:            selected.ClientID,
-			DeliveryQoS:         resolved.DeliveryQoS,
-			SubscriptionIDsJSON: resolved.SubscriptionIDsJSON,
-			WinnerNoLocal:       resolved.NoLocal,
-			WinnerRAP:           resolved.RAP,
-			ShareGroup:          c.shareGroup,
-			SharedTaskID:        task.TaskID,
+		assignedStore, ok := c.store.(store.AssignedSharedSubscriptionStore)
+		if !ok {
+			return fmt.Errorf("shared subscription store does not support durable assignment")
 		}
-
-		start := time.Now()
-		_, inserted, err := c.taskStore.AppendClientTask(c.ctx, start, selected.ClientID, task.MessageID, plan)
-		metric.RecordDeliveryEnqueueDelay("shared", plan.DeliveryQoS, sharedConsumerEnqueueResult(inserted, err), time.Since(start))
-		if err == nil && !inserted {
-			metric.RecordDuplicateDelivery("shared", "enqueue")
-		}
+		claimed, applied, err := assignedStore.ClaimShareGroupTask(c.ctx, task.TaskID, c.shareGroup, shared.TaskAssignment{
+			ClientID: selected.ClientID, OwnerNodeID: selected.OwnerNodeID, DeliveryQoS: resolved.DeliveryQoS,
+			SubscriptionIDs: resolved.SubscriptionIDsJSON, NoLocal: resolved.NoLocal, RAP: resolved.RAP,
+		})
 		if err != nil {
-			return fmt.Errorf("failed to append client task: %w", err)
+			return fmt.Errorf("failed to claim shared task: %w", err)
 		}
-
-		wakeStart := time.Now()
-		wakeMode := c.wakeMode(selected)
-		wakeErr := c.wakeClient(selected, task)
-		metric.RecordDeliveryWakeDelay("shared", wakeMode, sharedConsumerWakeResult(wakeErr), time.Since(wakeStart))
-		if wakeErr == nil {
+		if !applied {
 			return nil
 		}
-		lastWakeErr = wakeErr
-		logger.Logger.Warn().
-			Err(wakeErr).
-			Str("shareGroup", c.shareGroup).
-			Uint64("ownerNodeID", selected.OwnerNodeID).
-			Msg("failed to wake shared subscription client")
-		remaining = removeOnlineCandidate(remaining, selected.ClientID)
-		remaining = prioritizeOwnerCandidates(remaining, selected.OwnerNodeID)
-	}
-	if lastWakeErr != nil {
-		return fmt.Errorf("failed to wake any shared subscription client: %w", lastWakeErr)
+		return c.enqueueAssignedTask(claimed)
 	}
 	return fmt.Errorf("no eligible client selected")
+}
+
+// enqueueAssignedTask 使用任务中已持久化的投递方案向固定成员入队。
+//
+// Client delivery 以稳定 (clientID, MessageID) 去重，因此 complete 失败后的再次调用
+// 不会生成第二条逻辑消息。只有 delivery 写入成功后才严格 complete；complete 错误必须
+// 返回给消费循环，使游标保持不变并在下一轮继续恢复原 assignee。
+func (c *SharedSubscriptionConsumer) enqueueAssignedTask(task *shared.ShareGroupTask) error {
+	if task == nil || task.AssignedClientID == "" {
+		return fmt.Errorf("assigned shared task has no client")
+	}
+	plan := delivery.ClientPlan{
+		ClientID: task.AssignedClientID, DeliveryQoS: task.DeliveryQoS,
+		SubscriptionIDsJSON: task.SubscriptionIDs, WinnerNoLocal: task.WinnerNoLocal,
+		WinnerRAP: task.WinnerRAP, ShareGroup: c.shareGroup, SharedTaskID: task.TaskID,
+	}
+	start := time.Now()
+	// 先建立可持久恢复的 client delivery，再完成共享任务；顺序不能反转。
+	_, status, err := c.taskStore.AppendClientTask(c.ctx, start, plan.ClientID, task.MessageID, plan)
+	metric.RecordDeliveryEnqueueDelay("shared", plan.DeliveryQoS, sharedConsumerEnqueueResult(status, err), time.Since(start))
+	if err == nil && status == store.DeliveryAppendDuplicate {
+		metric.RecordDuplicateDelivery("shared", "enqueue")
+	}
+	if err != nil {
+		return fmt.Errorf("failed to append client task: %w", err)
+	}
+	assignedStore := c.store.(store.AssignedSharedSubscriptionStore)
+	// complete 是严格状态转换。失败时保留 assigned，禁止回滚到 pending 或改派。
+	if err := assignedStore.CompleteAssignedShareGroupTask(c.ctx, task.TaskID, c.shareGroup, plan.ClientID); err != nil {
+		return fmt.Errorf("failed to complete assigned shared task: %w", err)
+	}
+	member := &domain.OnlineShareGroupMember{ClientID: plan.ClientID, OwnerNodeID: task.AssignedOwnerNodeID}
+	wakeStart := time.Now()
+	wakeErr := c.wakeClient(member, task)
+	metric.RecordDeliveryWakeDelay("shared", c.wakeMode(member), sharedConsumerWakeResult(wakeErr), time.Since(wakeStart))
+	if wakeErr != nil {
+		logger.Logger.Warn().Err(wakeErr).Str("shareGroup", c.shareGroup).Uint64("ownerNodeID", member.OwnerNodeID).Str("clientID", member.ClientID).Msg("failed to wake assigned shared subscription client")
+	}
+	return nil
+}
+
+// processAssignedTasks 恢复本组所有未完成的 assigned 任务。
+// 恢复不查询在线候选、不重新计算订阅选项，只重放任务中已持久化的固定方案。
+func (c *SharedSubscriptionConsumer) processAssignedTasks() error {
+	assignedStore, ok := c.store.(store.AssignedSharedSubscriptionStore)
+	if !ok {
+		return fmt.Errorf("shared subscription store does not support durable assignment")
+	}
+	tasks, err := assignedStore.ReadAssignedShareGroupTasks(c.ctx, c.shareGroup, defaultBatchSize)
+	if err != nil {
+		return err
+	}
+	for _, task := range tasks {
+		if err := c.enqueueAssignedTask(task); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *SharedSubscriptionConsumer) selectClientForTask(
@@ -490,12 +516,15 @@ func (c *SharedSubscriptionConsumer) isRemoteOwner(ownerNodeID uint64) bool {
 	return ownerNodeID != 0 && c.localNodeID != 0 && ownerNodeID != c.localNodeID
 }
 
-func sharedConsumerEnqueueResult(inserted bool, err error) string {
+func sharedConsumerEnqueueResult(status store.DeliveryAppendStatus, err error) string {
 	if err != nil {
 		return "error"
 	}
-	if !inserted {
+	if status == store.DeliveryAppendDuplicate {
 		return "duplicate"
+	}
+	if status == store.DeliveryAppendStale {
+		return "stale"
 	}
 	return "success"
 }
@@ -505,27 +534,6 @@ func sharedConsumerWakeResult(err error) string {
 		return "error"
 	}
 	return "success"
-}
-
-func (c *SharedSubscriptionConsumer) scanTimeoutTasks() {
-	defer c.wg.Done()
-
-	ticker := time.NewTicker(defaultProcessingTimeout / 2)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-c.ctx.Done():
-			return
-		case <-ticker.C:
-			c.processTimeoutTasks()
-		}
-	}
-}
-
-func (c *SharedSubscriptionConsumer) processTimeoutTasks() {
-	cutoffTime := time.Now().Add(-defaultProcessingTimeout)
-	c.rollbackSvc.RequeueTimeoutTasks(c.ctx, c.shareGroup, cutoffTime)
 }
 
 func (c *SharedSubscriptionConsumer) sharedStrategy() domain.SharedDeliveryStrategy {

@@ -35,20 +35,21 @@ type K8sControlDependencies struct {
 	Control      config.ConsoleControl
 	BaseCluster  config.Cluster
 	ClusterState cluster_pkg.State
-	Membership   membershipJoiner
+	Membership   membershipManager
 	Traffic      cluster_pkg.TrafficController
 	HTTPClient   *http.Client
 }
 
-type membershipJoiner interface {
+type membershipManager interface {
 	AddNode(ctx context.Context, nodeID uint64, target string) (*raft_pkg.MembershipResult, error)
+	RemoveNode(ctx context.Context, nodeID uint64) (*raft_pkg.MembershipResult, error)
 }
 
 type K8sControlClient struct {
 	cfg                        config.ConsoleK8sControl
 	baseCluster                config.Cluster
 	clusterState               cluster_pkg.State
-	membership                 membershipJoiner
+	membership                 membershipManager
 	traffic                    cluster_pkg.TrafficController
 	httpClient                 *http.Client
 	activationProber           activationProber
@@ -145,9 +146,20 @@ func (c *K8sControlClient) RunClusterNodeAction(
 	action string,
 ) (*api.ConsoleClusterNodeActionResult, error) {
 	action = strings.ToLower(strings.TrimSpace(action))
-	if action != "join" {
+	switch action {
+	case "join":
+		return c.joinClusterNode(ctx, node)
+	case "decommission":
+		return c.decommissionClusterNode(ctx, node)
+	default:
 		return nil, fmt.Errorf("unsupported k8s cluster node action %q", action)
 	}
+}
+
+func (c *K8sControlClient) joinClusterNode(
+	ctx context.Context,
+	node string,
+) (*api.ConsoleClusterNodeActionResult, error) {
 	candidate, ok, err := c.findCandidate(ctx, node)
 	if err != nil {
 		return nil, err
@@ -166,7 +178,7 @@ func (c *K8sControlClient) RunClusterNodeAction(
 	}
 
 	result, err := c.membership.AddNode(ctx, candidate.NodeID, candidate.RaftAddress)
-	actionResult := membershipActionResult(candidate, result, err)
+	actionResult := membershipActionResult("join", candidate, result, err)
 	if err != nil {
 		return actionResult, err
 	}
@@ -174,6 +186,43 @@ func (c *K8sControlClient) RunClusterNodeAction(
 		return nil, fmt.Errorf("store joined cluster node metadata: %w", err)
 	}
 	c.startActivation(candidate)
+	return actionResult, nil
+}
+
+func (c *K8sControlClient) decommissionClusterNode(
+	ctx context.Context,
+	node string,
+) (*api.ConsoleClusterNodeActionResult, error) {
+	candidate, ok, err := c.findCandidate(ctx, node)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("candidate node not found")
+	}
+	if candidate.NodeID == 0 {
+		return nil, fmt.Errorf("candidate node id is required")
+	}
+	if c.membership == nil {
+		return nil, errors.New("raft membership manager is unavailable")
+	}
+	if c.clusterState == nil {
+		return nil, errors.New("cluster state is unavailable")
+	}
+
+	c.markDraining(candidate.NodeID, "decommission_requested")
+	result, err := c.membership.RemoveNode(ctx, candidate.NodeID)
+	actionResult := membershipActionResult("decommission", candidate, result, err)
+	if err != nil {
+		return actionResult, err
+	}
+	if err := c.clusterState.RemoveNode(ctx, candidate.NodeID); err != nil {
+		actionResult.Status = "failed"
+		actionResult.Message = "node metadata removal failed"
+		return actionResult, fmt.Errorf("remove decommissioned cluster node metadata: %w", err)
+	}
+	actionResult.Status = "decommissioned"
+	actionResult.Message = "node decommissioned from raft cluster"
 	return actionResult, nil
 }
 
@@ -250,6 +299,14 @@ func (c *K8sControlClient) startActivation(candidate api.ConsoleCandidateNode) {
 	metric.SetNodeTrafficState(candidate.NodeID, cluster_pkg.TrafficStateJoining)
 	metric.RecordNodeActivationAttempt(candidate.NodeID)
 	go c.activateNode(candidate)
+}
+
+func (c *K8sControlClient) markDraining(nodeID uint64, reason string) {
+	if c == nil || c.traffic == nil || nodeID == 0 {
+		return
+	}
+	c.traffic.SetNodeState(nodeID, cluster_pkg.TrafficStateDraining, reason)
+	metric.SetNodeTrafficState(nodeID, cluster_pkg.TrafficStateDraining)
 }
 
 func (c *K8sControlClient) activateNode(candidate api.ConsoleCandidateNode) {
@@ -541,19 +598,24 @@ func candidateEligibility(
 }
 
 func membershipActionResult(
+	action string,
 	candidate api.ConsoleCandidateNode,
 	result *raft_pkg.MembershipResult,
 	err error,
 ) *api.ConsoleClusterNodeActionResult {
-	status := "joined"
-	message := "node joined raft cluster"
+	status := action + "_completed"
+	message := "node " + action + " completed"
+	if action == "join" {
+		status = "joined"
+		message = "node joined raft cluster"
+	}
 	if err != nil {
 		status = "failed"
-		message = "node join failed"
+		message = "node " + action + " failed"
 	}
 	out := &api.ConsoleClusterNodeActionResult{
 		Node:    candidate.PodName,
-		Action:  "join",
+		Action:  action,
 		Status:  status,
 		Message: message,
 	}

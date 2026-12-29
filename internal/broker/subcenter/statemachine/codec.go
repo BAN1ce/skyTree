@@ -26,8 +26,8 @@ func EncodeUpdate(msg proto2.Message) ([]byte, error) {
 		cmd.Type = proto.TopicRequestType_DeleteClient
 	case *proto.DeleteTopicRequest:
 		cmd.Type = proto.TopicRequestType_DeleteTopic
-	case *proto.SetClientOwnerTokenRequest:
-		cmd.Type = proto.TopicRequestType_SetClientOwnerToken
+	case *proto.ApplyClientStateTransitionRequest:
+		cmd.Type = proto.TopicRequestType_ApplyClientStateTransition
 	default:
 		return nil, fmt.Errorf("unknown request type %T", msg)
 	}

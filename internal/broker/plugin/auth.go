@@ -4,123 +4,70 @@ import (
 	"context"
 	"errors"
 
+	"github.com/BAN1ce/skyTree/config"
+	brokerauth "github.com/BAN1ce/skyTree/internal/broker/auth"
+	"github.com/BAN1ce/skyTree/logger"
+	"github.com/BAN1ce/skyTree/pkg/extension"
 	packets "github.com/BAN1ce/skyTree/pkg/mqtt5"
 )
 
-// AuthPlugin 认证插件
-// 提供用户名密码认证和权限控制
+// AuthPlugin validates MQTT CONNECT credentials.
 type AuthPlugin struct {
-	users map[string]string // 用户名密码映射
+	cfg           config.AuthPlugin
+	authenticator brokerauth.ConnectAuthenticator
+	provider      extension.AuthProvider
+	identityStore *extension.IdentityStore
 }
 
-// NewAuthPlugin 创建认证插件
-func NewAuthPlugin() *AuthPlugin {
+// NewAuthPlugin creates a CONNECT auth plugin from configuration.
+func NewAuthPlugin(cfg config.AuthPlugin) (*AuthPlugin, error) {
+	authenticator, err := brokerauth.NewConnectAuthenticator(cfg)
+	if err != nil {
+		return nil, err
+	}
 	return &AuthPlugin{
-		users: map[string]string{
-			"admin": "admin123",
-			"user":  "user123",
-		},
+		cfg:           cfg,
+		authenticator: authenticator,
+	}, nil
+}
+
+// NewAuthPluginWithProvider creates a CONNECT auth plugin from an embedded-app provider.
+func NewAuthPluginWithProvider(provider extension.AuthProvider, identityStore *extension.IdentityStore) *AuthPlugin {
+	return &AuthPlugin{
+		provider:      provider,
+		identityStore: identityStore,
 	}
 }
 
-// OnReceivedConnect 实现连接认证
+// OnReceivedConnect validates username/password or rejects anonymous clients.
 func (a *AuthPlugin) OnReceivedConnect(ctx context.Context, clientID string, connect *packets.Connect) error {
-	// 如果没有用户名密码，允许连接（匿名连接）
-	if !connect.UsernameFlag || !connect.PasswordFlag {
+	if a != nil && a.provider != nil {
+		identity, err := a.provider.AuthenticateConnect(ctx, clientID, connect)
+		if err != nil {
+			if a.identityStore != nil {
+				a.identityStore.Delete(clientID)
+			}
+			return err
+		}
+		if a.identityStore != nil {
+			a.identityStore.Set(clientID, identity)
+		}
 		return nil
 	}
-
-	// 验证用户名密码
-	username := string(connect.Username)
-	password := string(connect.Password)
-
-	if expectedPassword, exists := a.users[username]; !exists || expectedPassword != password {
-		return errors.New("authentication failed: invalid username or password")
+	if a == nil || a.authenticator == nil {
+		return errors.New("authentication unavailable")
 	}
-
-	return nil
-}
-
-// OnSubscribe 实现订阅权限控制
-func (a *AuthPlugin) OnSubscribe(ctx context.Context, clientID string, subscribe *packets.Subscribe) error {
-	// 这里可以实现基于用户名的订阅权限控制
-	// 例如：某些用户只能订阅特定主题
-
-	// 示例：admin用户可以订阅所有主题，user用户只能订阅user/开头的主题
-	// 这里需要从context或其他地方获取用户名信息
-
-	return nil
-}
-
-// OnReceivedPublish 实现发布权限控制
-func (a *AuthPlugin) OnReceivedPublish(ctx context.Context, clientID string, publish *packets.Publish) error {
-	// 这里可以实现基于用户名的发布权限控制
-	// 例如：某些用户只能发布到特定主题
-
-	return nil
-}
-
-// 其他方法保持空实现
-func (a *AuthPlugin) OnSendConnAck(ctx context.Context, clientID string, connAck *packets.ConnAck) error {
-	return nil
-}
-
-func (a *AuthPlugin) OnSendSubAck(ctx context.Context, clientID string, subAck *packets.Suback) error {
-	return nil
-}
-
-func (a *AuthPlugin) OnReceivedUnsubscribe(ctx context.Context, clientID string, unsubscribe *packets.Unsubscribe) error {
-	return nil
-}
-
-func (a *AuthPlugin) OnSendUnsubAck(ctx context.Context, clientID string, unsubAck *packets.Unsuback) error {
-	return nil
-}
-
-func (a *AuthPlugin) OnSendPublish(ctx context.Context, clientID string, publish *packets.Publish) error {
-	return nil
-}
-
-func (a *AuthPlugin) OnReceivedPubAck(ctx context.Context, clientID string, pubAck *packets.Puback) error {
-	return nil
-}
-
-func (a *AuthPlugin) OnSendPubAck(ctx context.Context, clientID string, pubAck *packets.Puback) error {
-	return nil
-}
-
-func (a *AuthPlugin) OnReceivedPubRel(ctx context.Context, clientID string, pubRel *packets.Pubrel) error {
-	return nil
-}
-
-func (a *AuthPlugin) OnSendPubRel(ctx context.Context, clientID string, pubRel *packets.Pubrel) error {
-	return nil
-}
-
-func (a *AuthPlugin) OnReceivedPubRec(ctx context.Context, clientID string, pubRec *packets.Pubrec) error {
-	return nil
-}
-
-func (a *AuthPlugin) OnSendPubRec(ctx context.Context, clientID string, pubRec *packets.Pubrec) error {
-	return nil
-}
-
-func (a *AuthPlugin) OnReceivedPubComp(ctx context.Context, clientID string, pubComp *packets.Pubcomp) error {
-	return nil
-}
-
-func (a *AuthPlugin) OnSendPubComp(ctx context.Context, clientID string, pubComp *packets.Pubcomp) error {
-	return nil
-}
-
-func (a *AuthPlugin) OnReceivedPingReq(ctx context.Context, clientID string, pingReq *packets.Pingreq) error {
-	return nil
-}
-
-func (a *AuthPlugin) OnSendPingResp(ctx context.Context, clientID string, pingResp *packets.Pingresp) error {
-	return nil
-}
-
-func (a *AuthPlugin) OnReceivedDisconnect(ctx context.Context, clientID string, disconnect *packets.Disconnect) error {
+	hasCredentials := connect != nil && connect.UsernameFlag && connect.PasswordFlag
+	if !hasCredentials {
+		if a.cfg.AllowAnonymous {
+			return nil
+		}
+		logger.Logger.Warn().Str("client", clientID).Msg("connect rejected: authentication required")
+		return brokerauth.ErrAuthenticationFailed
+	}
+	if err := a.authenticator.AuthenticateConnect(ctx, clientID, connect); err != nil {
+		logger.Logger.Warn().Str("client", clientID).Msg("connect authentication failed")
+		return brokerauth.ErrAuthenticationFailed
+	}
 	return nil
 }

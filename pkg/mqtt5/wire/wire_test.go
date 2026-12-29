@@ -58,6 +58,22 @@ func TestDecodeRejectsInvalidFixedHeaderFlags(t *testing.T) {
 	}
 }
 
+func TestDecodeRejectsReservedPacketTypeZero(t *testing.T) {
+	t.Parallel()
+
+	_, err := wire.Decode(bytes.NewReader([]byte{0x00, 0x00}), wire.DecodeOptions{})
+	if err == nil {
+		t.Fatal("Decode returned nil error")
+	}
+	var wireErr *wire.WireError
+	if !errors.As(err, &wireErr) {
+		t.Fatalf("Decode error = %T, want *wire.WireError", err)
+	}
+	if wireErr.Kind != wire.ErrMalformedPacket {
+		t.Fatalf("WireError.Kind = %v, want %v", wireErr.Kind, wire.ErrMalformedPacket)
+	}
+}
+
 // TestEncodeRejectsQoS0PublishWithDup 确认编码侧拒绝 QoS 0 且 DUP=1 的 PUBLISH。
 func TestEncodeRejectsQoS0PublishWithDup(t *testing.T) {
 	t.Parallel()
@@ -395,7 +411,7 @@ func TestEncodeRejectsEmptyReasonCodesForSubackAndUnsuback(t *testing.T) {
 	}
 }
 
-func TestDecodeRejectsSharedSubscriptionGroupContainingWildcard(t *testing.T) {
+func TestDecodePreservesInvalidSubscribeFilterForHandlerReasonCode(t *testing.T) {
 	t.Parallel()
 
 	raw := appendFixedHeader(mqtt5.SUBSCRIBE, 0x02, []byte{
@@ -405,17 +421,40 @@ func TestDecodeRejectsSharedSubscriptionGroupContainingWildcard(t *testing.T) {
 		0x00, // sub options
 	})
 
-	_, err := wire.Decode(bytes.NewReader(raw), wire.DecodeOptions{})
-	if err == nil {
-		t.Fatal("Decode returned nil error")
+	packet, err := wire.Decode(bytes.NewReader(raw), wire.DecodeOptions{})
+	if err != nil {
+		t.Fatalf("Decode returned error: %v", err)
 	}
 
-	var wireErr *wire.WireError
-	if !errors.As(err, &wireErr) {
-		t.Fatalf("Decode error = %T, want *wire.WireError", err)
+	subscribe, ok := packet.Content.(*mqtt5.Subscribe)
+	if !ok {
+		t.Fatalf("Content = %T, want *mqtt5.Subscribe", packet.Content)
 	}
-	if wireErr.Kind != wire.ErrMalformedPacket {
-		t.Fatalf("WireError.Kind = %v, want %v", wireErr.Kind, wire.ErrMalformedPacket)
+	if got := subscribe.Subscriptions[0].Topic; got != "$share/g+/a" {
+		t.Fatalf("topic filter = %q, want %q", got, "$share/g+/a")
+	}
+}
+
+func TestDecodePreservesInvalidUnsubscribeFilterForHandlerReasonCode(t *testing.T) {
+	t.Parallel()
+
+	raw := appendFixedHeader(mqtt5.UNSUBSCRIBE, 0x02, []byte{
+		0x00, 0x01, // packet id
+		0x00, // property length
+		0x00, 0x05, 'a', '/', '#', '/', 'b',
+	})
+
+	packet, err := wire.Decode(bytes.NewReader(raw), wire.DecodeOptions{})
+	if err != nil {
+		t.Fatalf("Decode returned error: %v", err)
+	}
+
+	unsubscribe, ok := packet.Content.(*mqtt5.Unsubscribe)
+	if !ok {
+		t.Fatalf("Content = %T, want *mqtt5.Unsubscribe", packet.Content)
+	}
+	if got := unsubscribe.Topics[0]; got != "a/#/b" {
+		t.Fatalf("topic filter = %q, want %q", got, "a/#/b")
 	}
 }
 

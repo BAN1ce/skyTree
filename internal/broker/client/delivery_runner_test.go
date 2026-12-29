@@ -14,6 +14,7 @@ import (
 	"github.com/BAN1ce/skyTree/config"
 	"github.com/BAN1ce/skyTree/internal/broker/client/rate"
 	"github.com/BAN1ce/skyTree/internal/broker/delivery"
+	deliveryevent "github.com/BAN1ce/skyTree/internal/broker/delivery/event"
 	"github.com/BAN1ce/skyTree/internal/broker/plugin"
 	shared_manager "github.com/BAN1ce/skyTree/internal/broker/sharedsubscription/manager"
 	"github.com/BAN1ce/skyTree/logger"
@@ -51,6 +52,23 @@ func (c *callbackConn) SetDeadline(time.Time) error      { return nil }
 func (c *callbackConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *callbackConn) SetWriteDeadline(time.Time) error { return nil }
 
+type writeErrorCloseTrackingConn struct {
+	writeErr error
+	closed   atomic.Bool
+}
+
+func (c *writeErrorCloseTrackingConn) Read([]byte) (int, error)  { return 0, io.EOF }
+func (c *writeErrorCloseTrackingConn) Write([]byte) (int, error) { return 0, c.writeErr }
+func (c *writeErrorCloseTrackingConn) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+func (c *writeErrorCloseTrackingConn) LocalAddr() net.Addr              { return dummyAddr("local") }
+func (c *writeErrorCloseTrackingConn) RemoteAddr() net.Addr             { return dummyAddr("remote") }
+func (c *writeErrorCloseTrackingConn) SetDeadline(time.Time) error      { return nil }
+func (c *writeErrorCloseTrackingConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *writeErrorCloseTrackingConn) SetWriteDeadline(time.Time) error { return nil }
+
 type fakeCursorStore struct {
 	readTasksCalls atomic.Int64
 
@@ -60,11 +78,11 @@ type fakeCursorStore struct {
 	advanceCursorFn      func(ctx context.Context, cursor store.DeliveryCursor) error
 }
 
-func (f *fakeCursorStore) ReadCursor(ctx context.Context, clientID string) (*store.DeliveryCursor, error) {
+func (f *fakeCursorStore) ReadCursor(ctx context.Context, req store.DeliveryCursorReadRequest) (*store.DeliveryCursor, error) {
 	if f.readCursorFn != nil {
-		return f.readCursorFn(ctx, clientID)
+		return f.readCursorFn(ctx, req.ClientID)
 	}
-	return &store.DeliveryCursor{ClientID: clientID, LastTS: time.UnixMicro(0), LastTaskID: uuid.Nil}, nil
+	return &store.DeliveryCursor{ClientID: req.ClientID, StateEpoch: req.ExpectedStateEpoch, LastTS: time.UnixMicro(0), LastTaskID: uuid.Nil}, nil
 }
 func (f *fakeCursorStore) AdvanceCursor(ctx context.Context, cursor store.DeliveryCursor) error {
 	if f.advanceCursorFn != nil {
@@ -72,10 +90,10 @@ func (f *fakeCursorStore) AdvanceCursor(ctx context.Context, cursor store.Delive
 	}
 	return nil
 }
-func (f *fakeCursorStore) ReadTasks(ctx context.Context, clientID string, lastTS time.Time, lastTaskID uuid.UUID, limit int) ([]*store.DeliveryTask, error) {
+func (f *fakeCursorStore) ReadTasks(ctx context.Context, req store.DeliveryReadRequest) ([]*store.DeliveryTask, error) {
 	f.readTasksCalls.Add(1)
 	if f.readTasksFn != nil {
-		return f.readTasksFn(ctx, clientID, lastTS, lastTaskID, limit)
+		return f.readTasksFn(ctx, req.ClientID, req.AfterTS, req.AfterTaskID, req.Limit)
 	}
 	return nil, nil
 }
@@ -129,6 +147,18 @@ func (f *fakeSharedCompletionStore) AppendShareGroupCursor(context.Context, stri
 func (f *fakeSharedCompletionStore) QueryShareGroupTaskByMessageID(context.Context, string, uuid.UUID, []sharedsubscription.TaskStatus) (*sharedsubscription.ShareGroupTask, error) {
 	panic("not used")
 }
+func (f *fakeSharedCompletionStore) ClaimShareGroupTask(context.Context, uuid.UUID, string, sharedsubscription.TaskAssignment) (*sharedsubscription.ShareGroupTask, bool, error) {
+	panic("not used")
+}
+func (f *fakeSharedCompletionStore) ReadAssignedShareGroupTasks(context.Context, string, int) ([]*sharedsubscription.ShareGroupTask, error) {
+	panic("not used")
+}
+func (f *fakeSharedCompletionStore) CompleteAssignedShareGroupTask(_ context.Context, taskID uuid.UUID, group, _ string) error {
+	f.taskID = taskID
+	f.group = group
+	f.markCalls.Add(1)
+	return nil
+}
 
 // Test: initial connection should read once then wait; a wake should trigger an immediate probe.
 func TestDeliveryRunner_InitialProbeThenWakeTriggersProbe(t *testing.T) {
@@ -165,7 +195,7 @@ func TestDeliveryRunner_InitialProbeThenWakeTriggersProbe(t *testing.T) {
 		deliveryCursorStore: delivery.CursorStore(cs),
 	}
 
-	go cl.runClientDeliveryRunner()
+	go cl.runClientDeliveryRunner(cl.getID(), cl.getStateEpoch())
 
 	// Initial probe should happen quickly (exact timing not guaranteed, so allow a small window).
 	deadline := time.Now().Add(200 * time.Millisecond)
@@ -239,7 +269,7 @@ func TestDeliveryRunner_WakeReadErrorRetriesThenStopsOnSuccess(t *testing.T) {
 	cl.component = &Component{
 		deliveryCursorStore: delivery.CursorStore(cs),
 	}
-	go cl.runClientDeliveryRunner()
+	go cl.runClientDeliveryRunner(cl.getID(), cl.getStateEpoch())
 
 	// Wait for initial probe.
 	deadline := time.Now().Add(200 * time.Millisecond)
@@ -742,6 +772,7 @@ func TestDeliverSingleClientDeliveryTask_MissingPayloadAdvancesCursor(t *testing
 
 	cl := NewClient(c1)
 	cl.ID = "c1"
+	cl.setStateEpoch(7)
 	cl.ctx, cl.cancel = context.WithCancelCause(context.Background())
 	cl.component.plugin = &plugin.Plugins{}
 
@@ -751,6 +782,9 @@ func TestDeliverSingleClientDeliveryTask_MissingPayloadAdvancesCursor(t *testing
 			return nil, store.ErrMessagePayloadNotFound
 		},
 		advanceCursorFn: func(ctx context.Context, cursor store.DeliveryCursor) error {
+			if cursor.StateEpoch != 7 {
+				t.Fatalf("cursor state epoch = %d, want 7", cursor.StateEpoch)
+			}
 			if cursor.ClientID != "c1" {
 				t.Fatalf("expected AdvanceCursor clientID=c1, got %q", cursor.ClientID)
 			}
@@ -937,6 +971,7 @@ func TestHandlePubAckAdvancesCursorInTaskOrderWhenAcksArriveOutOfOrder(t *testin
 
 	c := NewClient(&bufferConn{})
 	c.ID = "client-a"
+	c.setStateEpoch(7)
 	c.ctx = context.Background()
 	c.publishBucket = rate.NewBucket(2)
 	c.publishBucket.GetToken(c.ctx)
@@ -945,6 +980,9 @@ func TestHandlePubAckAdvancesCursorInTaskOrderWhenAcksArriveOutOfOrder(t *testin
 	var advanced []store.DeliveryCursor
 	c.component.deliveryCursorStore = delivery.CursorStore(&fakeCursorStore{
 		advanceCursorFn: func(_ context.Context, cursor store.DeliveryCursor) error {
+			if cursor.StateEpoch != 7 {
+				t.Fatalf("cursor state epoch = %d, want 7", cursor.StateEpoch)
+			}
 			advanced = append(advanced, cursor)
 			return nil
 		},
@@ -999,6 +1037,29 @@ func TestHandlePubAckAdvancesCursorInTaskOrderWhenAcksArriveOutOfOrder(t *testin
 	}
 }
 
+func TestHandleQoS0DirectNotifyClosesClientOnWriteError(t *testing.T) {
+	logger.Logger = &logger.SkyLogger{Logger: zerolog.New(io.Discard)}
+	writeErr := errors.New("write failed")
+	conn := &writeErrorCloseTrackingConn{writeErr: writeErr}
+	cl := NewClient(conn)
+	cl.ID = "client-a"
+	cl.ctx, cl.cancel = context.WithCancelCause(context.Background())
+
+	cl.handleQoS0DirectNotify(&deliveryevent.Notify{
+		Kind: deliveryevent.KindQoS0Direct,
+		Message: &brokerpublish.Message{
+			Publish: &packets.Publish{Topic: "topic/a", Payload: []byte("payload")},
+		},
+	})
+
+	if !conn.closed.Load() {
+		t.Fatal("expected direct write failure to close client connection")
+	}
+	if cause := context.Cause(cl.ctx); !errors.Is(cause, writeErr) {
+		t.Fatalf("expected context cause to preserve write error, got %v", cause)
+	}
+}
+
 func assertClientHistogramSampleCount(t *testing.T, collector prometheus.Collector, labels map[string]string, want uint64) {
 	t.Helper()
 	if got := clientHistogramSampleCount(t, collector, labels); got != want {
@@ -1043,4 +1104,42 @@ func clientMetricLabelsMatch(item *dto.Metric, labels map[string]string) bool {
 		}
 	}
 	return true
+}
+
+// 一个窗口释放事件只能唤醒一次。若等待令牌时吞掉它，下一批会一直等到兜底轮询。
+func TestWindowReleaseWakesQueueWithoutAnotherPublish(t *testing.T) {
+	c := NewClient(&bufferConn{})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	c.ctx = ctx
+	c.publishBucket = rate.NewBucket(1)
+	c.publishBucket.TryGetToken()
+	c.deliveryWakeCh = make(chan struct{}, 1)
+	c.WakeDeliveryRunner()
+	cfg := config.DefaultDeliveryRunner()
+	cfg.InflightWaitTick = time.Second
+	cfg.WakeMaxWait = time.Minute
+	result := make(chan bool, 1)
+	go func() {
+		for {
+			switch c.prepareDeliveryRunnerProbe(cfg) {
+			case deliveryRunnerContinue:
+				continue
+			case deliveryRunnerExit:
+				result <- false
+				return
+			default:
+				result <- c.waitForDeliveryWake(cfg.WakeMaxWait) == tasksReady
+				return
+			}
+		}
+	}()
+	for len(c.deliveryWakeCh) > 0 && ctx.Err() == nil {
+		time.Sleep(time.Millisecond)
+	}
+	c.publishBucket.PutToken()
+	c.WakeDeliveryRunner()
+	if !<-result {
+		t.Fatal("ACK released window but queue is still waiting for a publish")
+	}
 }

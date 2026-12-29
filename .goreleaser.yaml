@@ -1,0 +1,150 @@
+# GoReleaser configuration for SkyTree.
+# Docs: https://goreleaser.com
+version: 2
+
+project_name: skytree
+
+before:
+  hooks:
+    - go mod download
+
+builds:
+  - id: skytree
+    main: ./cmd/main.go
+    binary: skytree
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+      - -X github.com/BAN1ce/skyTree/internal/version.Version={{ .Version }}
+      - -X github.com/BAN1ce/skyTree/internal/version.GitCommit={{ .ShortCommit }}
+      - -X github.com/BAN1ce/skyTree/internal/version.ReleaseDate={{ .Date }}
+      - -X github.com/BAN1ce/skyTree/internal/version.BuildTime={{ .Date }}
+
+archives:
+  - id: skytree
+    ids:
+      - skytree
+    name_template: >-
+      {{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}
+    formats:
+      - tar.gz
+    files:
+      - README.md
+      - LICENSE
+      - CHANGELOG.md
+      - src: etc/config.example.yaml
+        dst: etc
+
+checksum:
+  name_template: "checksums.txt"
+  algorithm: sha256
+
+dockers:
+  - id: skytree-amd64
+    goos: linux
+    goarch: amd64
+    ids:
+      - skytree
+    dockerfile: Dockerfile.release
+    use: buildx
+    image_templates:
+      - "ghcr.io/ban1ce/skytree:{{ .Version }}-amd64"
+    extra_files:
+      - etc/config.yaml
+    build_flag_templates:
+      - "--platform=linux/amd64"
+      - "--label=org.opencontainers.image.title={{ .ProjectName }}"
+      - "--label=org.opencontainers.image.version={{ .Version }}"
+      - "--label=org.opencontainers.image.revision={{ .FullCommit }}"
+      - "--label=org.opencontainers.image.created={{ .Date }}"
+      - "--label=org.opencontainers.image.source=https://github.com/BAN1ce/skyTree"
+      - "--label=org.opencontainers.image.licenses=MIT"
+  - id: skytree-arm64
+    goos: linux
+    goarch: arm64
+    ids:
+      - skytree
+    dockerfile: Dockerfile.release
+    use: buildx
+    image_templates:
+      - "ghcr.io/ban1ce/skytree:{{ .Version }}-arm64"
+    extra_files:
+      - etc/config.yaml
+    build_flag_templates:
+      - "--platform=linux/arm64"
+      - "--label=org.opencontainers.image.title={{ .ProjectName }}"
+      - "--label=org.opencontainers.image.version={{ .Version }}"
+      - "--label=org.opencontainers.image.revision={{ .FullCommit }}"
+      - "--label=org.opencontainers.image.created={{ .Date }}"
+      - "--label=org.opencontainers.image.source=https://github.com/BAN1ce/skyTree"
+      - "--label=org.opencontainers.image.licenses=MIT"
+
+docker_manifests:
+  - name_template: "ghcr.io/ban1ce/skytree:{{ .Version }}"
+    image_templates:
+      - "ghcr.io/ban1ce/skytree:{{ .Version }}-amd64"
+      - "ghcr.io/ban1ce/skytree:{{ .Version }}-arm64"
+  - name_template: "ghcr.io/ban1ce/skytree:latest"
+    image_templates:
+      - "ghcr.io/ban1ce/skytree:{{ .Version }}-amd64"
+      - "ghcr.io/ban1ce/skytree:{{ .Version }}-arm64"
+
+# Keyless signing of the checksums file via cosign + GitHub OIDC.
+signs:
+  - cmd: cosign
+    certificate: "${artifact}.pem"
+    args:
+      - sign-blob
+      - "--output-certificate=${certificate}"
+      - "--output-signature=${signature}"
+      - "${artifact}"
+      - --yes
+    artifacts: checksum
+    output: true
+
+# Keyless signing of published container images via cosign + GitHub OIDC.
+docker_signs:
+  - cmd: cosign
+    artifacts: all
+    args:
+      - sign
+      - "${artifact}@${digest}"
+      - --yes
+    output: true
+
+changelog:
+  use: git
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+      - "merge conflict"
+      - Merge pull request
+      - Merge branch
+  groups:
+    - title: Features
+      regexp: '^.*?feat(\(.+\))??!?:.+$'
+      order: 0
+    - title: Bug fixes
+      regexp: '^.*?fix(\(.+\))??!?:.+$'
+      order: 1
+    - title: Others
+      order: 999
+
+release:
+  github:
+    owner: BAN1ce
+    name: skyTree
+  prerelease: auto
+  draft: false

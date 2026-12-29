@@ -46,6 +46,12 @@ func Start(ctx context.Context, cfg config.AppConfig) (*Runtime, error) {
 func (r *Runtime) BuildClients(cfg config.AppConfig, keyStore store.KeyStore) {
 	r.ClusterState = cluster_pkg.NewStateImpl(keyStore)
 	r.Traffic = cluster_pkg.NewTrafficTracker()
+	// Static cluster members are not run through the Kubernetes activation
+	// path, so they would otherwise stay untracked and CanRouteToNode would
+	// reject all cross-node MQTT delivery.
+	for nodeID := range cfg.Cluster.Member {
+		r.Traffic.SetNodeState(nodeID, cluster_pkg.TrafficStateReady, "configured_member")
+	}
 	r.Traffic.SetNodeState(cfg.Cluster.LocalNodeID, cluster_pkg.TrafficStateReady, "")
 	r.RaftGRPCClient = grpc_client.NewRaftGRPCClient(
 		cfg.Cluster.LocalNodeID,

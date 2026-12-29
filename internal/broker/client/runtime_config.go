@@ -80,7 +80,7 @@ func (c *Client) brokerRuntimeConfig() config.Broker {
 }
 
 func brokerConfigIsEmpty(cfg config.Broker) bool {
-	return reflect.DeepEqual(cfg, config.Broker{})
+	return reflect.ValueOf(&cfg).Elem().IsZero()
 }
 
 func mergePartialBrokerRuntimeConfig(def config.Broker, cfg config.Broker) config.Broker {
@@ -94,23 +94,8 @@ func mergePartialBrokerRuntimeConfig(def config.Broker, cfg config.Broker) confi
 	if cfg.KeepAlive != 0 {
 		merged.KeepAlive = cfg.KeepAlive
 	}
-	if cfg.ConnectAckProperty.ReceiveMaximum != 0 {
-		merged.ConnectAckProperty.ReceiveMaximum = cfg.ConnectAckProperty.ReceiveMaximum
-	}
-	if cfg.ConnectAckProperty.MaxQos != 0 {
-		merged.ConnectAckProperty.MaxQos = cfg.ConnectAckProperty.MaxQos
-	}
-	if cfg.ConnectAckProperty.RetainAvailable != 0 {
-		merged.ConnectAckProperty.RetainAvailable = cfg.ConnectAckProperty.RetainAvailable
-	}
-	if cfg.ConnectAckProperty.MaximumPacketSize != 0 {
-		merged.ConnectAckProperty.MaximumPacketSize = cfg.ConnectAckProperty.MaximumPacketSize
-	}
-	if cfg.ConnectAckProperty.TopicAliasMaximum != 0 {
-		merged.ConnectAckProperty.TopicAliasMaximum = cfg.ConnectAckProperty.TopicAliasMaximum
-	}
-	if cfg.ConnectAckProperty.ServerKeepAlive != 0 {
-		merged.ConnectAckProperty.ServerKeepAlive = cfg.ConnectAckProperty.ServerKeepAlive
+	if !connectAckConfigIsEmpty(cfg.ConnectAckProperty) {
+		merged.ConnectAckProperty = cfg.ConnectAckProperty
 	}
 	if cfg.ClientRateLimit.MessagesPerSecond != 0 {
 		merged.ClientRateLimit.MessagesPerSecond = cfg.ClientRateLimit.MessagesPerSecond
@@ -122,6 +107,10 @@ func mergePartialBrokerRuntimeConfig(def config.Broker, cfg config.Broker) confi
 		merged.ACL.QoS0RejectPolicy = cfg.ACL.QoS0RejectPolicy
 	}
 	return merged
+}
+
+func connectAckConfigIsEmpty(prop config.ConnectAckProperty) bool {
+	return reflect.DeepEqual(prop, config.ConnectAckProperty{})
 }
 
 func (c *Client) writeTimeout() time.Duration {

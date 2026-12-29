@@ -15,10 +15,13 @@ const (
 	opAdvanceCursor          opType = "append_cursor"
 	opDeleteClientState      opType = "delete_client_state"
 	opDeleteSharedTasks      opType = "delete_shared_tasks"
+	opApplyClientTransition  opType = "apply_client_transition"
 	opAppendShareTask        opType = "append_share_task"
 	opUpdateShareTaskStatus  opType = "update_share_task_status"
 	opAppendShareGroupCursor opType = "append_share_group_cursor"
 	opRollbackShareGroupTask opType = "rollback_share_group_task"
+	opClaimShareTask         opType = "claim_share_task"
+	opCompleteShareTask      opType = "complete_share_task"
 )
 
 type updateRequest struct {
@@ -34,6 +37,7 @@ type appendTaskRequest struct {
 	TaskID            string  `json:"task_id"`
 	ClientID          string  `json:"client_id"`
 	MessageID         string  `json:"message_id"`
+	StateEpoch        uint64  `json:"state_epoch"`
 	DeliveryQoS       int     `json:"delivery_qos"`
 	SubscriptionIDs   []int32 `json:"subscription_ids,omitempty"`
 	NoLocal           bool    `json:"no_local"`
@@ -45,12 +49,23 @@ type appendTaskRequest struct {
 type advanceCursorRequest struct {
 	UpdatedTSUnixNano int64  `json:"updated_ts_unix_nano"`
 	ClientID          string `json:"client_id"`
+	StateEpoch        uint64 `json:"state_epoch"`
 	LastTSUnixNano    int64  `json:"last_ts_unix_nano"`
 	LastTaskID        string `json:"last_task_id"`
 }
 
 type deleteClientStateRequest struct {
 	ClientID string `json:"client_id"`
+}
+
+type applyClientTransitionRequest struct {
+	TransitionID      string `json:"transition_id"`
+	ClientID          string `json:"client_id"`
+	Kind              int32  `json:"kind"`
+	FromEpoch         uint64 `json:"from_epoch"`
+	ToEpoch           uint64 `json:"to_epoch"`
+	OwnerToken        string `json:"owner_token"`
+	CreatedAtUnixNano int64  `json:"created_at_unix_nano"`
 }
 
 type deleteSharedTasksRequest struct {
@@ -82,6 +97,20 @@ type updateShareTaskStatusRequest struct {
 	OldStatus  sharedsubscription.TaskStatus `json:"old_status"`
 	NewStatus  sharedsubscription.TaskStatus `json:"new_status"`
 	NowNano    int64                         `json:"now_nano"`
+}
+
+type claimShareTaskRequest struct {
+	TaskID     string                            `json:"task_id"`
+	ShareGroup string                            `json:"share_group"`
+	Assignment sharedsubscription.TaskAssignment `json:"assignment"`
+	NowNano    int64                             `json:"now_nano"`
+}
+
+type completeShareTaskRequest struct {
+	TaskID     string `json:"task_id"`
+	ShareGroup string `json:"share_group"`
+	ClientID   string `json:"client_id"`
+	NowNano    int64  `json:"now_nano"`
 }
 
 type appendShareGroupCursorRequest struct {

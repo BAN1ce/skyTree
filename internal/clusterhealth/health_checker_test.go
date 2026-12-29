@@ -114,6 +114,47 @@ func TestHealthCheckerEmitRecoveryEventUsesProvidedDowntime(t *testing.T) {
 	}
 }
 
+func TestHealthCheckerIsAllHealthy(t *testing.T) {
+	hc := &HealthChecker{
+		statuses: map[uint64]*ClusterHealthInfo{
+			1: {Status: HealthStatusHealthy},
+			2: {Status: HealthStatusUnknown},
+		},
+	}
+	if hc.IsAllHealthy() {
+		t.Fatal("expected unknown status to fail readiness")
+	}
+	hc.statuses[2].Status = HealthStatusHealthy
+	if !hc.IsAllHealthy() {
+		t.Fatal("expected all healthy clusters to pass")
+	}
+}
+
+func TestHealthCheckerIsReadyIgnoresCachedHealth(t *testing.T) {
+	hc := &HealthChecker{
+		cluster:          &raft.Cluster{},
+		systemClusterIDs: []uint64{raft.ClusterIDSubCenter},
+		statuses: map[uint64]*ClusterHealthInfo{
+			raft.ClusterIDSubCenter: {Status: HealthStatusHealthy},
+		},
+	}
+	if !hc.IsAllHealthy() {
+		t.Fatal("cached status should still report healthy")
+	}
+	if hc.IsReady() {
+		t.Fatal("expected not ready when no live raft leader is available")
+	}
+}
+
+func TestHealthCheckerIsReadyRequiresHostedClusters(t *testing.T) {
+	if (*HealthChecker)(nil).IsReady() {
+		t.Fatal("expected nil checker to be not ready")
+	}
+	if (&HealthChecker{cluster: &raft.Cluster{}}).IsReady() {
+		t.Fatal("expected not ready when no hosted clusters are configured")
+	}
+}
+
 func ensureTestLogger(t *testing.T) {
 	t.Helper()
 	if logger.Logger == nil {

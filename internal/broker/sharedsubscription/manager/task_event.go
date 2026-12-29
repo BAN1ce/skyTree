@@ -8,12 +8,16 @@ import (
 	"github.com/google/uuid"
 )
 
+// TaskAppendedEvent 描述一个已经持久化的共享订阅任务。
+//
+// manager 使用该事件确保 consumer 存在并唤醒本地/远程节点重新扫描 share group。
 type TaskAppendedEvent struct {
 	ShareGroup  string
 	TopicFilter string
 	TaskID      uuid.UUID
 }
 
+// Validate 校验事件是否包含定位共享任务所需的最小字段。
 func (e TaskAppendedEvent) Validate() error {
 	if e.ShareGroup == "" {
 		return fmt.Errorf("shareGroup is empty")
@@ -27,7 +31,7 @@ func (e TaskAppendedEvent) Validate() error {
 	return nil
 }
 
-// NotifyTaskAppended is the domain entrypoint after a shared subscription task is persisted.
+// NotifyTaskAppended 是共享订阅任务持久化后的领域入口。
 func (m *SharedSubscriptionManager) NotifyTaskAppended(ctx context.Context, event TaskAppendedEvent) error {
 	if m == nil {
 		return nil
@@ -45,7 +49,7 @@ func (m *SharedSubscriptionManager) NotifyTaskAppended(ctx context.Context, even
 	return nil
 }
 
-// HandleRemoteTaskAppended wakes the local shared consumer for a task announced by a peer node.
+// HandleRemoteTaskAppended 处理其他节点广播的共享任务追加事件，并唤醒本地 consumer。
 func (m *SharedSubscriptionManager) HandleRemoteTaskAppended(ctx context.Context, event TaskAppendedEvent) error {
 	if m == nil {
 		return nil

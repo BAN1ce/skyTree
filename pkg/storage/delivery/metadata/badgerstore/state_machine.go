@@ -13,6 +13,7 @@ import (
 
 type taskValue struct {
 	MessageID         string  `json:"message_id"`
+	StateEpoch        uint64  `json:"state_epoch"`
 	DeliveryQoS       int     `json:"delivery_qos"`
 	SubscriptionIDs   []int32 `json:"subscription_ids,omitempty"`
 	NoLocal           bool    `json:"no_local"`
@@ -24,24 +25,44 @@ type taskValue struct {
 type cursorValue struct {
 	UpdatedTSUnixNano int64  `json:"updated_ts_unix_nano"`
 	ClientID          string `json:"client_id"`
+	StateEpoch        uint64 `json:"state_epoch"`
 	LastTSUnixNano    int64  `json:"last_ts_unix_nano"`
 	LastTaskID        string `json:"last_task_id"`
 }
 
+type clientStateValue struct {
+	ClientID   string `json:"client_id"`
+	StateEpoch uint64 `json:"state_epoch"`
+	Active     bool   `json:"active"`
+	OwnerToken string `json:"owner_token,omitempty"`
+}
+
+type transitionApplyValue struct {
+	TransitionID      string `json:"transition_id"`
+	ClientID          string `json:"client_id"`
+	Kind              int32  `json:"kind"`
+	FromEpoch         uint64 `json:"from_epoch"`
+	ToEpoch           uint64 `json:"to_epoch"`
+	OwnerToken        string `json:"owner_token,omitempty"`
+	CreatedAtUnixNano int64  `json:"created_at_unix_nano"`
+}
+
 type shareTaskValue struct {
-	ShareGroup      string                        `json:"share_group"`
-	TopicFilter     string                        `json:"topic_filter"`
-	MessageID       string                        `json:"message_id"`
-	DeliveryQoS     int                           `json:"delivery_qos"`
-	PublishQoS      int                           `json:"publish_qos"`
-	PublisherClient string                        `json:"publisher_client,omitempty"`
-	SubscriptionIDs string                        `json:"subscription_ids,omitempty"`
-	WinnerNoLocal   bool                          `json:"winner_no_local"`
-	WinnerRAP       bool                          `json:"winner_rap"`
-	Status          sharedsubscription.TaskStatus `json:"status"`
-	ProcessedByNode uint64                        `json:"processed_by_node"`
-	ProcessedAtNano int64                         `json:"processed_at_nano"`
-	RollbackReason  string                        `json:"rollback_reason,omitempty"`
+	ShareGroup          string                        `json:"share_group"`
+	TopicFilter         string                        `json:"topic_filter"`
+	MessageID           string                        `json:"message_id"`
+	DeliveryQoS         int                           `json:"delivery_qos"`
+	PublishQoS          int                           `json:"publish_qos"`
+	PublisherClient     string                        `json:"publisher_client,omitempty"`
+	SubscriptionIDs     string                        `json:"subscription_ids,omitempty"`
+	WinnerNoLocal       bool                          `json:"winner_no_local"`
+	WinnerRAP           bool                          `json:"winner_rap"`
+	Status              sharedsubscription.TaskStatus `json:"status"`
+	ProcessedByNode     uint64                        `json:"processed_by_node"`
+	ProcessedAtNano     int64                         `json:"processed_at_nano"`
+	RollbackReason      string                        `json:"rollback_reason,omitempty"`
+	AssignedClientID    string                        `json:"assigned_client_id,omitempty"`
+	AssignedOwnerNodeID uint64                        `json:"assigned_owner_node_id,omitempty"`
 }
 
 type shareCursorValue struct {
@@ -53,14 +74,16 @@ type shareCursorValue struct {
 }
 
 type readTasksQuery struct {
-	ClientID       string
-	LastTSUnixNano int64
-	LastTaskID     uuid.UUID
-	Limit          int
+	ClientID           string
+	ExpectedStateEpoch uint64
+	LastTSUnixNano     int64
+	LastTaskID         uuid.UUID
+	Limit              int
 }
 
 type readCursorQuery struct {
-	ClientID string
+	ClientID           string
+	ExpectedStateEpoch uint64
 }
 
 type readBacklogSummaryQuery struct{}
@@ -75,6 +98,11 @@ type readShareTasksQuery struct {
 type queryProcessingShareTasksBeforeQuery struct {
 	ShareGroup string
 	BeforeNano int64
+}
+
+type readAssignedShareTasksQuery struct {
+	ShareGroup string
+	Limit      int
 }
 
 type readShareCursorQuery struct {
@@ -126,10 +154,16 @@ func (s *DeliveryStateMachine) applyUpdate(req *updateRequest) (statemachine.Res
 		return s.updateDeleteClientState(req)
 	case opDeleteSharedTasks:
 		return s.updateDeleteSharedTasks(req)
+	case opApplyClientTransition:
+		return s.updateApplyClientTransition(req)
 	case opAppendShareTask:
 		return s.updateAppendShareTask(req)
 	case opUpdateShareTaskStatus:
 		return s.updateShareTaskStatus(req)
+	case opClaimShareTask:
+		return s.updateClaimShareTask(req)
+	case opCompleteShareTask:
+		return s.updateCompleteShareTask(req)
 	case opRollbackShareGroupTask:
 		return s.updateRollbackShareGroupTask(req)
 	case opAppendShareGroupCursor:
@@ -157,6 +191,11 @@ func (s *DeliveryStateMachine) Lookup(q interface{}) (interface{}, error) {
 			return ([]*sharedsubscription.ShareGroupTask)(nil), nil
 		}
 		return s.queryProcessingShareTasksBefore(v)
+	case *readAssignedShareTasksQuery:
+		if v == nil || v.ShareGroup == "" || v.Limit <= 0 {
+			return ([]*sharedsubscription.ShareGroupTask)(nil), nil
+		}
+		return s.readAssignedShareTasks(v)
 	case *readShareCursorQuery:
 		if v == nil || v.ShareGroup == "" {
 			return (*sharedsubscription.ShareGroupCursor)(nil), nil

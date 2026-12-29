@@ -13,11 +13,14 @@ import (
 func TestNewBrokerReturnsErrorWhenServerConfigInvalid(t *testing.T) {
 	_, err := NewBroker(
 		config.Broker{
-			Listen: []string{"mqtt://127.0.0.1:1883"},
+			Listen:                         []string{"mqtt://127.0.0.1:1883"},
+			ConnectionEstablishmentTimeout: 30 * time.Second,
+			MaxConnections:                 50000,
 		},
 		config.Plugins{},
 		config.Cluster{},
 		config.DeliveryRunner{},
+		config.DefaultShutdownConfig(),
 	)
 	if err == nil {
 		t.Fatal("expected error for invalid broker listener protocol")
@@ -30,7 +33,9 @@ func TestNewBrokerReturnsErrorWhenServerConfigInvalid(t *testing.T) {
 func TestNewBrokerCreatesPublishRetryWorker(t *testing.T) {
 	b, err := NewBroker(
 		config.Broker{
-			Listen: []string{"tcp://127.0.0.1:0"},
+			Listen:                         []string{"tcp://127.0.0.1:0"},
+			ConnectionEstablishmentTimeout: 30 * time.Second,
+			MaxConnections:                 50000,
 			MessageRetry: config.MessageRetry{
 				MaxRetryCount:     3,
 				Interval:          30 * time.Second,
@@ -41,6 +46,7 @@ func TestNewBrokerCreatesPublishRetryWorker(t *testing.T) {
 		config.Plugins{},
 		config.Cluster{},
 		config.DeliveryRunner{},
+		config.DefaultShutdownConfig(),
 	)
 	if err != nil {
 		t.Fatalf("NewBroker returned error: %v", err)
@@ -59,15 +65,44 @@ func TestNewBrokerCreatesPublishRetryWorker(t *testing.T) {
 	}
 }
 
+func TestNewBrokerIgnoresBuiltInACLConfig(t *testing.T) {
+	b, err := NewBroker(
+		config.Broker{
+			Listen:                         []string{"tcp://127.0.0.1:0"},
+			ConnectionEstablishmentTimeout: 30 * time.Second,
+			MaxConnections:                 50000,
+			MessageRetry: config.MessageRetry{
+				MaxRetryCount:     3,
+				Interval:          30 * time.Second,
+				MaxTimeout:        300 * time.Second,
+				SchedulerInterval: 250 * time.Millisecond,
+			},
+		},
+		config.Plugins{ACL: config.ACLPlugin{Enabled: true}},
+		config.Cluster{},
+		config.DeliveryRunner{},
+		config.DefaultShutdownConfig(),
+	)
+	if err != nil {
+		t.Fatalf("NewBroker returned error: %v", err)
+	}
+	if b == nil {
+		t.Fatal("NewBroker returned nil broker")
+	}
+}
+
 func TestNewBrokerHonorsInjectedPublishRetry(t *testing.T) {
 	schedule := &newBrokerRetryScheduleStub{}
 	b, err := NewBroker(
 		config.Broker{
-			Listen: []string{"tcp://127.0.0.1:0"},
+			Listen:                         []string{"tcp://127.0.0.1:0"},
+			ConnectionEstablishmentTimeout: 30 * time.Second,
+			MaxConnections:                 50000,
 		},
 		config.Plugins{},
 		config.Cluster{},
 		config.DeliveryRunner{},
+		config.DefaultShutdownConfig(),
 		WithPublishRetry(schedule),
 	)
 	if err != nil {

@@ -321,9 +321,6 @@ func decodeSubscribe(cur *cursor) (*mqtt5.Subscribe, error) {
 		if opts&0xc0 != 0 {
 			return nil, malformed(mqtt5.SUBSCRIBE, "subscription options", "reserved bits must be zero")
 		}
-		if err := validateTopicFilter(mqtt5.SUBSCRIBE, "topic filter", topic); err != nil {
-			return nil, err
-		}
 		out.Subscriptions = append(out.Subscriptions, sub)
 	}
 	if len(out.Subscriptions) == 0 {
@@ -379,9 +376,6 @@ func decodeUnsubscribe(cur *cursor) (*mqtt5.Unsubscribe, error) {
 	for cur.remaining() > 0 {
 		topic, err := cur.readString("topic filter")
 		if err != nil {
-			return nil, err
-		}
-		if err := validateTopicFilter(mqtt5.UNSUBSCRIBE, "topic filter", topic); err != nil {
 			return nil, err
 		}
 		out.Topics = append(out.Topics, topic)

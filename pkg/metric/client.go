@@ -30,4 +30,26 @@ var (
 		Name: "skytree_mqtt_client_disconnect_total",
 		Help: "Total number of MQTT client disconnects.",
 	})
+
+	MQTTConnectionsActive = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "skytree_mqtt_connections_active",
+		Help: "Current number of admitted MQTT transport connections, including connections still establishing.",
+	})
+
+	MQTTConnectionRejectionsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "skytree_mqtt_connection_rejections_total",
+		Help: "Total number of rejected MQTT transport connections by reason.",
+	}, []string{"reason"})
+
+	MQTTConnectionEstablishmentTimeoutsTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "skytree_mqtt_connection_establishment_timeouts_total",
+		Help: "Total number of MQTT connections closed because establishment timed out.",
+	})
 )
+
+func RecordMQTTConnectionRejected(reason string) {
+	if reason != "limit" {
+		reason = unknownLabel
+	}
+	MQTTConnectionRejectionsTotal.WithLabelValues(reason).Inc()
+}

@@ -36,9 +36,26 @@ func (c *Client) getOwnerToken() string {
 	return c.ownerToken
 }
 
+func (c *Client) getStateEpoch() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.stateEpoch
+}
+
+// hasSessionOwnership reports whether this connection completed CONNECT and holds
+// a non-empty owner token for session/subscription state mutations.
+func (c *Client) hasSessionOwnership() bool {
+	return c != nil && c.connAckAccepted.Load() && c.getOwnerToken() != ""
+}
+
 // setOwnerToken sets the fencing token for the current active connection.
 func (c *Client) setOwnerToken(token string) {
 	c.ownerToken = token
+}
+
+func (c *Client) setStateEpoch(stateEpoch uint64) {
+	c.stateEpoch = stateEpoch
 }
 
 func (c *Client) MetaString() string {

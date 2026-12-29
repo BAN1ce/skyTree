@@ -2,8 +2,11 @@ package memory
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"math"
+	"sort"
 	"sync"
 	"time"
 
@@ -14,11 +17,17 @@ import (
 
 const neverExpireSessionInterval = ^uint32(0)
 
+// Core 是 session center 的内存领域核心。
+//
+// 它同时维护 session payload 和 session owner，所有写入都在同一把锁下完成，
+// 以保证 owner token fencing、离线状态保存和会话过期判断的一致性。
 type Core struct {
-	sessions *proto_session.ClusterSessions
-	mux      sync.RWMutex
+	sessions        *proto_session.ClusterSessions
+	localEpochLimit uint64 // 单机已落盘的预留上限，Raft 和普通内存实现为 0。
+	mux             sync.RWMutex
 }
 
+// NewCore 创建空的 session center 内存核心。
 func NewCore() *Core {
 	return &Core{
 		sessions: &proto_session.ClusterSessions{
@@ -28,28 +37,21 @@ func NewCore() *Core {
 	}
 }
 
-func (s *Core) OpenSessionForConnect(ctx context.Context, request *proto_session.OpenSessionForConnectRequest) (*proto_session.OpenSessionForConnectResponse, error) {
+// AcquireSessionStateForConnect 在一个临界区内完成逻辑 session 打开或替换、owner takeover
+// 以及派生状态通知生成。
+//
+// 该方法是 Raft/WAL 单条日志的领域边界：调用方只有拿到同一次 apply 的响应，才能确认
+// Session、OwnerToken 与 StateEpoch 彼此对应。StateEpoch 只表示逻辑 MQTT session，普通网络
+// 重连仅更换 OwnerToken，不会推进 epoch。Transition 只是派生存储 best-effort 通知。
+func (s *Core) AcquireSessionStateForConnect(
+	ctx context.Context,
+	request *proto_session.AcquireSessionStateForConnectRequest,
+) (*proto_session.AcquireSessionStateForConnectResponse, error) {
 	_ = ctx
 	s.mux.Lock()
 	defer s.mux.Unlock()
 
-	return s.openSessionForConnect(request)
-}
-
-func (s *Core) TakeOverSessionOwner(ctx context.Context, request *proto_session.TakeOverSessionOwnerRequest) (*proto_session.TakeOverSessionOwnerResponse, error) {
-	_ = ctx
-	s.mux.Lock()
-	defer s.mux.Unlock()
-
-	return s.takeOverSessionOwner(request)
-}
-
-func (s *Core) ReplaceSessionStateOnCleanStart(ctx context.Context, request *proto_session.ReplaceSessionStateOnCleanStartRequest) error {
-	_ = ctx
-	s.mux.Lock()
-	defer s.mux.Unlock()
-
-	return s.replaceSessionStateOnCleanStart(request)
+	return s.acquireSessionStateForConnect(request)
 }
 
 func (s *Core) SaveOfflineState(ctx context.Context, request *proto_session.SaveOfflineStateRequest) error {
@@ -92,6 +94,7 @@ func (s *Core) CommitOutgoingProgress(ctx context.Context, request *proto_sessio
 	return s.commitOutgoingProgress(request)
 }
 
+// DeleteSession 将 corrupted session 原子转换为可恢复的 RETIRE transition。
 func (s *Core) DeleteSession(ctx context.Context, request *proto_session.DeleteSessionRequest) error {
 	_ = ctx
 	s.mux.Lock()
@@ -162,94 +165,267 @@ func (s *Core) GetSessionOwners(ctx context.Context, request *proto_session.Read
 	}, nil
 }
 
+// DeleteExpiredSessions 删除 session center 中已过期的权威 session/owner。
+//
+// 派生状态清理不再通过 cleanup job 阻塞 CONNECT；调用方拿到 ClientID 后可以尽力清理
+// delivery/subscription 残留，失败也只能影响后台清理进度。
 func (s *Core) DeleteExpiredSessions(ctx context.Context, nowUnixNano int64) ([]string, error) {
 	_ = ctx
+	if nowUnixNano <= 0 {
+		return nil, fmt.Errorf("now unix nano must be positive")
+	}
 	s.mux.Lock()
 	defer s.mux.Unlock()
 
 	now := requestNowUnixNano(nowUnixNano)
-	deleted := make([]string, 0)
+	clientIDs := make([]string, 0)
 	for clientID, sessionState := range s.sessions.GetSessions() {
 		if !sessionExpired(sessionState, now) {
 			continue
 		}
+		clientIDs = append(clientIDs, clientID)
+	}
+	sort.Strings(clientIDs)
+	for _, clientID := range clientIDs {
+		// 过期扫描只删除 session center 权威状态；旧派生状态依赖 epoch/token fencing
+		// 与后台 reconcile，不再生成会阻塞 CONNECT 的 cleanup job。
 		delete(s.sessions.Sessions, clientID)
 		delete(s.sessions.Owners, clientID)
-		deleted = append(deleted, clientID)
 	}
-	return deleted, nil
+	return clientIDs, nil
 }
 
-func (s *Core) openSessionForConnect(request *proto_session.OpenSessionForConnectRequest) (*proto_session.OpenSessionForConnectResponse, error) {
-	clientID := request.GetClientID()
-	if clientID == "" {
+// retireSessionAuthorityLocked 删除指定 ClientID 的 session center 权威状态。
+//
+// 调用方必须持有 s.mux 写锁。旧派生状态不在此处同步删除，而是依赖 StateEpoch/OwnerToken
+// fencing 防止被新连接使用，再交给后台 reconcile 尽力清理。
+func (s *Core) retireSessionAuthorityLocked(clientID string, sessionState *proto_session.Session, nowUnixNano int64) {
+	_ = sessionState
+	_ = nowUnixNano
+	// 降级一致模型下，过期/损坏 session 只删除 session owner。
+	// 旧 subscription 与 delivery 由 epoch/token fencing 隔离，并由后台 reconcile 尽力清理。
+	delete(s.sessions.Sessions, clientID)
+	delete(s.sessions.Owners, clientID)
+}
+
+// acquireSessionStateForConnect 把 CONNECT 对 session、owner 和派生状态通知组合成一个原子决定。
+//
+// Session Center 是逻辑 MQTT session 的唯一权威状态日志：它分配 StateEpoch、接管 OwnerToken，
+// 并生成可重放的 ClientStateTransition。订阅中心和投递队列只是派生 projection，必须通过
+// 同一条 transition 幂等追上这里的权威状态；补偿 full sync 只用于运维修复，不是正常上线链路。
+func (s *Core) acquireSessionStateForConnect(
+	request *proto_session.AcquireSessionStateForConnectRequest,
+) (*proto_session.AcquireSessionStateForConnectResponse, error) {
+	if request == nil || request.GetClientID() == "" {
 		return nil, fmt.Errorf("client id is required")
 	}
-
-	oldSession := s.sessions.GetSessions()[clientID]
-	now := requestNowUnixNano(request.GetNowUnixNano())
-	if sessionExpired(oldSession, now) {
-		delete(s.sessions.Sessions, clientID)
-		delete(s.sessions.Owners, clientID)
-		oldSession = nil
+	owner := request.GetOwner()
+	if owner == nil {
+		return nil, fmt.Errorf("owner is required")
 	}
-	var effective *proto_session.Session
-	if oldSession != nil {
-		effective = cloneSession(oldSession)
-	} else {
+	clientID := request.GetClientID()
+	if owner.GetClientID() != clientID {
+		return nil, fmt.Errorf("owner client id does not match request client id")
+	}
+	if owner.GetOwnerToken() == "" {
+		return nil, fmt.Errorf("owner token is required")
+	}
+	if request.GetNowUnixNano() <= 0 {
+		return nil, fmt.Errorf("now unix nano must be positive")
+	}
+	now := request.GetNowUnixNano()
+	oldSession := s.sessions.GetSessions()[clientID]
+	oldOwner := s.sessions.GetOwners()[clientID]
+	corruptedSession := oldSession != nil && oldSession.GetStateEpoch() == 0
+	expiredSession := sessionExpired(oldSession, now)
+
+	// A retried Dragonboat NoOP-session SyncPropose carries the same OwnerToken.
+	// MQTT 5.0 session takeover is a different command: a new connection with a
+	// new OwnerToken for the same ClientID. The same command must not allocate
+	// another StateEpoch or emit a second REPLACE.
+	if isSameOwnerConnectRetry(oldSession, oldOwner, request, corruptedSession, expiredSession) {
+		return connectRetryResponse(oldSession, oldOwner)
+	}
+
+	newLogicalSession := oldSession == nil || request.GetCleanStart() || corruptedSession || expiredSession
+	effective := cloneSession(oldSession)
+	if effective == nil || request.GetCleanStart() || corruptedSession || expiredSession {
 		effective = &proto_session.Session{ClientID: clientID}
+	}
+	if newLogicalSession {
+		stateEpoch, err := s.allocateStateEpochLocked()
+		if err != nil {
+			return nil, err
+		}
+		effective.StateEpoch = stateEpoch
 	}
 	effective.ClientID = clientID
 	effective.WillMessage = cloneWillMessage(request.GetWillMessage())
 	effective.SessionExpiryInterval = request.GetSessionExpiryInterval()
 	effective.ExpireAtUnixNano = 0
 
+	newOwner := cloneOwner(owner)
+	var transition *proto_session.ClientStateTransition
+	if newLogicalSession {
+		kind := proto_session.ClientStateTransitionKind_CLIENT_STATE_TRANSITION_ACTIVATE
+		fromEpoch := uint64(0)
+		if oldSession != nil && !corruptedSession {
+			kind = proto_session.ClientStateTransitionKind_CLIENT_STATE_TRANSITION_REPLACE
+			fromEpoch = oldSession.GetStateEpoch()
+		}
+		transition = newClientStateTransition(clientStateTransitionSpec{
+			clientID:      clientID,
+			kind:          kind,
+			fromEpoch:     fromEpoch,
+			toEpoch:       effective.GetStateEpoch(),
+			ownerToken:    newOwner.GetOwnerToken(),
+			createdAtNano: now,
+		})
+	} else {
+		// 普通重连不推进 StateEpoch，但仍返回 owner 轮换通知。订阅中心用同一
+		// epoch + 新 OwnerToken 更新当前连接的订阅权限。
+		transition = newClientStateTransition(clientStateTransitionSpec{
+			clientID:      clientID,
+			kind:          proto_session.ClientStateTransitionKind_CLIENT_STATE_TRANSITION_ACTIVATE,
+			fromEpoch:     effective.GetStateEpoch(),
+			toEpoch:       effective.GetStateEpoch(),
+			ownerToken:    newOwner.GetOwnerToken(),
+			createdAtNano: now,
+		})
+	}
+	effective.LastConnectTransition = cloneTransition(transition)
 	s.sessions.Sessions[clientID] = effective
-	logger.Logger.Debug().Str("client", clientID).Msg("opened session for connect")
-
-	return &proto_session.OpenSessionForConnectResponse{
-		OldSession:       cloneSession(oldSession),
-		OldSessionExists: oldSession != nil,
-		Session:          cloneSession(effective),
-	}, nil
-}
-
-func (s *Core) takeOverSessionOwner(request *proto_session.TakeOverSessionOwnerRequest) (*proto_session.TakeOverSessionOwnerResponse, error) {
-	if request == nil || request.GetOwner() == nil {
-		return nil, fmt.Errorf("owner is required")
-	}
-	clientID := request.GetOwner().GetClientID()
-	if clientID == "" {
-		return nil, fmt.Errorf("client id is required")
-	}
-
-	oldOwner := s.sessions.GetOwners()[clientID]
-	newOwner := cloneOwner(request.GetOwner())
 	s.sessions.Owners[clientID] = newOwner
-	logger.Logger.Debug().Str("client", clientID).Uint64("node", newOwner.GetNodeID()).Bool("online", newOwner.GetOnline()).Msg("took over session owner")
 
-	return &proto_session.TakeOverSessionOwnerResponse{
+	logger.Logger.Debug().
+		Str("client", clientID).
+		Uint64("state_epoch", effective.GetStateEpoch()).
+		Bool("clean_start", request.GetCleanStart()).
+		Bool("derived_state_notification", transition != nil).
+		Msg("acquired session state and owner atomically")
+	return &proto_session.AcquireSessionStateForConnectResponse{
+		OldSession:          cloneSession(oldSession),
+		OldSessionExists:    oldSession != nil,
+		Session:             cloneSession(effective),
 		PreviousOwner:       cloneOwner(oldOwner),
 		PreviousOwnerExists: oldOwner != nil,
 		Owner:               cloneOwner(newOwner),
+		Transition:          cloneTransition(transition),
 	}, nil
 }
 
-func (s *Core) replaceSessionStateOnCleanStart(request *proto_session.ReplaceSessionStateOnCleanStartRequest) error {
-	clientID := request.GetClientID()
-	if clientID == "" {
-		return fmt.Errorf("client id is required")
+// allocateStateEpochLocked 分配严格大于所有持久 fence 的下一个 StateEpoch。
+// 溢出时在修改 sequence、session 或 owner 前返回错误，保证 acquire 原子失败。
+func (s *Core) allocateStateEpochLocked() (uint64, error) {
+	maxEpoch := s.sessions.StateSequence
+	// Raft 在同一条命令内推进序号。恢复旧快照时一次性校准，删除会话不回收序号。
+	if s.localEpochLimit != 0 && maxEpoch >= s.localEpochLimit {
+		return 0, fmt.Errorf("local session epoch range exhausted")
 	}
+	if maxEpoch == math.MaxUint64 {
+		return 0, fmt.Errorf("state epoch exhausted")
+	}
+	next := maxEpoch + 1
+	s.sessions.StateSequence = next
+	return next, nil
+}
 
-	s.sessions.Sessions[clientID] = &proto_session.Session{
-		ClientID:              clientID,
-		WillMessage:           cloneWillMessage(request.GetWillMessage()),
-		UnfinishedMessages:    nil,
-		SessionExpiryInterval: request.GetSessionExpiryInterval(),
-		ExpireAtUnixNano:      0,
+func (s *Core) maxObservedStateEpochLocked() uint64 {
+	maxEpoch := s.sessions.GetStateSequence()
+	observe := func(epoch uint64) {
+		if epoch > maxEpoch {
+			maxEpoch = epoch
+		}
 	}
-	logger.Logger.Debug().Str("client", clientID).Msg("replaced session state on clean start")
-	return nil
+	for _, sessionState := range s.sessions.GetSessions() {
+		observe(sessionState.GetStateEpoch())
+	}
+	return maxEpoch
+}
+
+type clientStateTransitionSpec struct {
+	clientID      string
+	kind          proto_session.ClientStateTransitionKind
+	fromEpoch     uint64
+	toEpoch       uint64
+	ownerToken    string
+	createdAtNano int64
+}
+
+// ErrLastConnectTransitionMissing is returned when a command looks like a
+// retried CONNECT (same OwnerToken) but the session has no stored
+// LastConnectTransition. Idempotency is defined by replaying that stored
+// result; inventing a same-epoch ACTIVATE would hide a missing record and
+// could skip a Clean Start that was never durably recorded.
+var ErrLastConnectTransitionMissing = errors.New("last connect transition is missing")
+
+// isSameOwnerConnectRetry is true only when the incoming command is the same
+// MQTT connection as the stored owner, not a new takeover and not a new
+// logical session. Corrupted or expired sessions are new logical sessions.
+func isSameOwnerConnectRetry(
+	oldSession *proto_session.Session,
+	oldOwner *proto_session.SessionOwner,
+	request *proto_session.AcquireSessionStateForConnectRequest,
+	corruptedSession, expiredSession bool,
+) bool {
+	if request == nil || oldSession == nil || oldOwner == nil || corruptedSession || expiredSession {
+		return false
+	}
+	owner := request.GetOwner()
+	if owner == nil || owner.GetOwnerToken() == "" {
+		return false
+	}
+	return oldOwner.GetOwnerToken() == owner.GetOwnerToken()
+}
+
+// connectRetryResponse returns the already-applied CONNECT result. The caller
+// must have established that this is a same-OwnerToken retry. The stored
+// LastConnectTransition is required; there is no compatibility path that
+// synthesizes one.
+func connectRetryResponse(
+	sessionState *proto_session.Session,
+	owner *proto_session.SessionOwner,
+) (*proto_session.AcquireSessionStateForConnectResponse, error) {
+	if sessionState == nil || owner == nil {
+		return nil, ErrLastConnectTransitionMissing
+	}
+	transition := cloneTransition(sessionState.GetLastConnectTransition())
+	if transition == nil {
+		return nil, ErrLastConnectTransitionMissing
+	}
+	return &proto_session.AcquireSessionStateForConnectResponse{
+		OldSession:          cloneSession(sessionState),
+		OldSessionExists:    true,
+		Session:             cloneSession(sessionState),
+		PreviousOwner:       cloneOwner(owner),
+		PreviousOwnerExists: true,
+		Owner:               cloneOwner(owner),
+		Transition:          transition,
+	}, nil
+}
+
+// 同一连接重试复用标识。持久会话重连时 epoch 不变，须区分每次连接的所有者。
+func newClientStateTransition(spec clientStateTransitionSpec) *proto_session.ClientStateTransition {
+	id := fmt.Sprintf("%s/state/%020d/%s", spec.clientID, spec.toEpoch, spec.kind.String())
+	if spec.fromEpoch == spec.toEpoch {
+		id += "/" + spec.ownerToken
+	}
+	return &proto_session.ClientStateTransition{
+		TransitionID:      id,
+		ClientID:          spec.clientID,
+		Kind:              spec.kind,
+		FromEpoch:         spec.fromEpoch,
+		ToEpoch:           spec.toEpoch,
+		OwnerToken:        spec.ownerToken,
+		CreatedAtUnixNano: spec.createdAtNano,
+	}
+}
+
+func cloneTransition(transition *proto_session.ClientStateTransition) *proto_session.ClientStateTransition {
+	if transition == nil {
+		return nil
+	}
+	return proto.Clone(transition).(*proto_session.ClientStateTransition)
 }
 
 func (s *Core) saveOfflineState(request *proto_session.SaveOfflineStateRequest) error {
@@ -272,7 +448,16 @@ func (s *Core) saveOfflineState(request *proto_session.SaveOfflineStateRequest) 
 	sessionState := s.sessions.GetSessions()[clientID]
 	sessionExpiryInterval := request.GetSessionExpiryInterval()
 	if sessionExpiryInterval == 0 {
-		return s.deleteSession(&proto_session.DeleteSessionRequest{ClientID: clientID})
+		// Session Expiry Interval=0 也是正式过期入口：原子生成 job，而不是直接删除 Session
+		// 后由 client 生命周期代码分步清理订阅和 delivery。
+		now := requestNowUnixNano(request.GetNowUnixNano())
+		if sessionState == nil {
+			sessionState = &proto_session.Session{ClientID: clientID, ExpireAtUnixNano: now}
+		} else {
+			sessionState.ExpireAtUnixNano = now
+		}
+		s.retireSessionAuthorityLocked(clientID, sessionState, now)
+		return nil
 	}
 	if sessionState == nil {
 		sessionState = &proto_session.Session{ClientID: clientID}
@@ -479,7 +664,9 @@ func requestNowUnixNano(now int64) int64 {
 	if now > 0 {
 		return now
 	}
-	return time.Now().UnixNano()
+	// Raft/WAL apply 不得读取本地时钟，否则不同副本会生成不同状态。旧请求缺少时间时使用
+	// 稳定下界仅维持非时间敏感操作的兼容；所有新写路径必须在写日志前填入显式时间。
+	return 1
 }
 
 func sessionExpired(session *proto_session.Session, now int64) bool {
@@ -499,9 +686,18 @@ func sessionExpiryDeadlineUnixNano(interval uint32, now int64) int64 {
 
 func (s *Core) deleteSession(request *proto_session.DeleteSessionRequest) error {
 	clientID := request.GetClientID()
-	logger.Logger.Debug().Str("client", clientID).Msg("delete session")
-	delete(s.sessions.Sessions, clientID)
-	delete(s.sessions.Owners, clientID)
+	if clientID == "" {
+		return fmt.Errorf("client id is required")
+	}
+	sessionState := s.sessions.GetSessions()[clientID]
+	if sessionState == nil {
+		return nil
+	}
+	// corrupted-session 不能直接丢弃派生状态恢复线索。它与 expiry 共用 RETIRE transition，
+	// ExpectedStateEpoch 把清理限制在当前逻辑 session；旧 transition 即使延迟重放也不能
+	// 删除后来创建的新 epoch。createdAt 使用日志内稳定的 0，避免 Raft apply 读取本地时钟。
+	s.retireSessionAuthorityLocked(clientID, sessionState, 0)
+	logger.Logger.Debug().Str("client", clientID).Msg("retired corrupted session")
 	return nil
 }
 
@@ -510,7 +706,11 @@ func (s *Core) WriteSnapshot(writer io.Writer) error {
 	s.mux.RLock()
 	defer s.mux.RUnlock()
 
-	data, err := proto.Marshal(s.sessions)
+	sessions := s.sessions
+	if s.localEpochLimit != 0 {
+		sessions = s.persistentSnapshotLocked()
+	}
+	data, err := (proto.MarshalOptions{Deterministic: true}).Marshal(sessions)
 	if err != nil {
 		return err
 	}
@@ -518,7 +718,7 @@ func (s *Core) WriteSnapshot(writer io.Writer) error {
 	return err
 }
 
-// RecoverSnapshot restores sessions from reader.
+// RecoverSnapshot 从 reader 恢复 session、owner 和序列。
 func (s *Core) RecoverSnapshot(reader io.Reader) error {
 	data, err := io.ReadAll(reader)
 	if err != nil {
@@ -538,6 +738,7 @@ func (s *Core) RecoverSnapshot(reader io.Reader) error {
 	if s.sessions.Owners == nil {
 		s.sessions.Owners = make(map[string]*proto_session.SessionOwner)
 	}
+	s.sessions.StateSequence = s.maxObservedStateEpochLocked()
 	return nil
 }
 

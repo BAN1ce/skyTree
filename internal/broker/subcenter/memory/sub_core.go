@@ -183,7 +183,7 @@ func (t *SubCore) createSub(clientID string, subOption *proto.SubOption) error {
 	subTopics, ok := t.clients.Clients[clientID]
 	if !ok {
 		t.clients.Clients[clientID] = &proto.ClientSubTopic{
-			Topics: make(map[string]*proto.SubOption, 10000),
+			Topics: make(map[string]*proto.SubOption, 8),
 		}
 		subTopics = t.clients.Clients[clientID]
 	}
@@ -300,8 +300,11 @@ func (t *SubCore) matchTopicClient(topic string) map[string]*proto.SubOption {
 // matchTopicClientV2 返回每个客户端命中的全部订阅，不在 sub 层折叠重叠订阅。
 // 客户端中心化投递需要保留完整匹配结果，由 client 层负责去重和最终投递参数选择。
 func (t *SubCore) matchTopicClientV2(topic string) map[string][]*proto.MatchedSubscription {
-	result := make(map[string][]*proto.MatchedSubscription)
+	var result map[string][]*proto.MatchedSubscription
 	t.walkMatchingTopicNodes(topic, func(node *proto.TreeNode) {
+		if result == nil && len(node.GetClient()) > 0 {
+			result = make(map[string][]*proto.MatchedSubscription, len(node.Client))
+		}
 		appendMatchedNodeClients(result, node)
 	})
 	return result

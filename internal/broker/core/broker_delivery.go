@@ -6,7 +6,6 @@ import (
 	"time"
 
 	brokerclient "github.com/BAN1ce/skyTree/internal/broker/client"
-	"github.com/BAN1ce/skyTree/internal/broker/delivery"
 	"github.com/BAN1ce/skyTree/logger"
 	brokerpublish "github.com/BAN1ce/skyTree/pkg/brokerapi/publish"
 	packets "github.com/BAN1ce/skyTree/pkg/mqtt5"
@@ -50,42 +49,23 @@ func (b *Broker) clearPublishedWillFromSession(ctx context.Context, willMsg *bro
 
 // routePublishClientMode 负责将一次 publish 路由为普通 client 任务或共享订阅任务。
 func (b *Broker) routePublishClientMode(ctx context.Context, m *brokerpublish.Message) error {
+	if b == nil {
+		return errors.New("broker is nil")
+	}
+	if m == nil {
+		return nil
+	}
 	publish := m.Publish
 	if publish == nil {
 		return nil
 	}
-	if b.delivery.taskStore == nil {
-		return errors.New("delivery task store is nil")
-	}
 	if err := b.processRetainedInternalPublish(publish, m.SendClientID); err != nil {
 		return err
 	}
-
-	routeRes, err := b.routePublishDelivery(ctx, publish, m.SendClientID)
-	if err != nil {
-		return err
+	if b.delivery.publisher == nil {
+		return errors.New("delivery publisher is nil")
 	}
-	if !hasDeliveryRoutes(routeRes) {
-		return nil
-	}
-
-	if publish.QoS == 0 && !b.config.broker.StoreQoS0 {
-		return b.handleQoS0DirectNoStore(ctx, m, publish, routeRes)
-	}
-
-	now := time.Now()
-	messageID, err := b.delivery.taskStore.SavePublishMessage(ctx, now, m.SendClientID, publish, m.MessageID)
-	if err != nil {
-		return err
-	}
-	if err := b.appendSharedDeliveryTasks(ctx, now, publish.Topic, messageID, routeRes.ShareGroupTasks); err != nil {
-		return err
-	}
-	if err := b.appendClientDeliveryTasks(ctx, now, publish.Topic, messageID, routeRes.Plans); err != nil {
-		return err
-	}
-	b.wakeClientDeliveryRunners(ctx, publish.Topic, routeRes.Plans)
-	return nil
+	return b.delivery.publisher.Publish(ctx, m)
 }
 
 func (b *Broker) processRetainedInternalPublish(publish *packets.Publish, publisherClientID string) error {
@@ -105,29 +85,23 @@ func (b *Broker) processRetainedInternalPublish(publish *packets.Publish, publis
 	return b.state.retain.PutRetainMessage(retained)
 }
 
-// routePublishDelivery 基于订阅中心计算当前 publish 的普通订阅和共享订阅目标。
-func (b *Broker) routePublishDelivery(ctx context.Context, publish *packets.Publish, senderClientID string) (*delivery.RouteResult, error) {
-	router := delivery.NewSubCenterRouter(b.state.subCenter)
-	return router.Route(ctx, publish, senderClientID)
-}
-
-func hasDeliveryRoutes(routeRes *delivery.RouteResult) bool {
-	return routeRes != nil && (len(routeRes.Plans) > 0 || len(routeRes.ShareGroupTasks) > 0)
-}
-
 // clientOptions 汇总 Broker 持有的依赖，构造每个新连接对应的 client 组件配置。
 func (b *Broker) clientOptions() []brokerclient.ComponentOption {
 	opts := []brokerclient.ComponentOption{
 		brokerclient.WithConfig(
 			brokerclient.Config{
-				WindowSize:           10,
-				ReadStoreTimeout:     3 * time.Second,
-				WriteTimeout:         5 * time.Second,
-				KeepAlive:            time.Duration(b.config.broker.KeepAlive) * time.Second,
-				BrokerConfig:         b.config.broker,
-				BrokerConfigResolved: true,
-				ClusterConfig:        b.config.cluster,
-				DeliveryConfig:       b.config.delivery,
+				WindowSize:                     10,
+				ReadStoreTimeout:               3 * time.Second,
+				WriteTimeout:                   5 * time.Second,
+				KeepAlive:                      time.Duration(b.config.broker.KeepAlive) * time.Second,
+				ConnectionEstablishmentTimeout: b.config.broker.ConnectionEstablishmentTimeout,
+				BrokerConfig:                   b.config.broker,
+				BrokerConfigResolved:           true,
+				ReservedTopics: brokerclient.ReservedTopicConfig{
+					AllowSysSubscriptions: b.hasSubscribeAuthorizer(),
+				},
+				ClusterConfig:  b.config.cluster,
+				DeliveryConfig: b.config.delivery,
 			}),
 		brokerclient.WithPlugin(b.pluginSet.hooks),
 		brokerclient.WithRetain(b.state.retain),
@@ -137,6 +111,7 @@ func (b *Broker) clientOptions() []brokerclient.ComponentOption {
 		brokerclient.WithDeliveryCursorStore(b.delivery.cursorStore),
 		brokerclient.WithClientDeliveryEvent(b.delivery.event),
 		brokerclient.WithSessionCenter(b.state.sessionCenter),
+		brokerclient.WithExpiredSessionCleanupNotifier(b.wakeExpiredSessionCleanup),
 		brokerclient.WithKeepAliveTracker(b.clients.keepAliveTracker),
 		brokerclient.WithStateRouter(b.state.router),
 		brokerclient.WithNotifyWillMessageChan(b.will.messageChan),
@@ -153,4 +128,8 @@ func (b *Broker) clientOptions() []brokerclient.ComponentOption {
 		opts = append(opts, brokerclient.WithSharedSubscriptionManager(b.shared.manager))
 	}
 	return opts
+}
+
+func (b *Broker) hasSubscribeAuthorizer() bool {
+	return b != nil && b.pluginSet.hooks != nil && len(b.pluginSet.hooks.OnSubscribe) > 0
 }

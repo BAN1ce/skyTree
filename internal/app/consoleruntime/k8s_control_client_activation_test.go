@@ -12,16 +12,23 @@ import (
 )
 
 type fakeMembershipJoiner struct {
-	result *raft_pkg.MembershipResult
-	err    error
+	result  *raft_pkg.MembershipResult
+	err     error
+	removed []uint64
 }
 
-func (f fakeMembershipJoiner) AddNode(context.Context, uint64, string) (*raft_pkg.MembershipResult, error) {
+func (f *fakeMembershipJoiner) AddNode(context.Context, uint64, string) (*raft_pkg.MembershipResult, error) {
+	return f.result, f.err
+}
+
+func (f *fakeMembershipJoiner) RemoveNode(_ context.Context, nodeID uint64) (*raft_pkg.MembershipResult, error) {
+	f.removed = append(f.removed, nodeID)
 	return f.result, f.err
 }
 
 type recordingClusterState struct {
-	added []*cluster_pkg.NodeMeta
+	added   []*cluster_pkg.NodeMeta
+	removed []uint64
 }
 
 func (s *recordingClusterState) AddNode(_ context.Context, node *cluster_pkg.NodeMeta) error {
@@ -29,7 +36,8 @@ func (s *recordingClusterState) AddNode(_ context.Context, node *cluster_pkg.Nod
 	return nil
 }
 
-func (s *recordingClusterState) RemoveNode(context.Context, uint64) error {
+func (s *recordingClusterState) RemoveNode(_ context.Context, nodeID uint64) error {
+	s.removed = append(s.removed, nodeID)
 	return nil
 }
 
@@ -80,7 +88,7 @@ func TestK8sControlClientJoinStartsActivationAndMarksReady(t *testing.T) {
 		},
 		BaseCluster:  config.Cluster{GRPC: config.GRPC{AllowInsecure: true}},
 		ClusterState: state,
-		Membership: fakeMembershipJoiner{
+		Membership: &fakeMembershipJoiner{
 			result: &raft_pkg.MembershipResult{},
 		},
 		Traffic: tracker,
@@ -133,7 +141,7 @@ func TestK8sControlClientJoinMarksSuspectWhenActivationFails(t *testing.T) {
 		},
 		BaseCluster:  config.Cluster{GRPC: config.GRPC{AllowInsecure: true}},
 		ClusterState: &recordingClusterState{},
-		Membership: fakeMembershipJoiner{
+		Membership: &fakeMembershipJoiner{
 			result: &raft_pkg.MembershipResult{},
 		},
 		Traffic: tracker,
@@ -181,6 +189,66 @@ func waitForTrafficState(t *testing.T, tracker *cluster_pkg.TrafficTracker, node
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("node %d traffic state = %s, want %s", nodeID, tracker.NodeTrafficState(nodeID), want)
+}
+
+func TestK8sControlClientDecommissionMarksDrainingAndRemovesNode(t *testing.T) {
+	tracker := cluster_pkg.NewTrafficTracker()
+	state := &recordingClusterState{}
+	membership := &fakeMembershipJoiner{
+		result: &raft_pkg.MembershipResult{
+			NodeID: 2,
+			Groups: []raft_pkg.MembershipGroupResult{
+				{ClusterID: 10, ClusterName: "alpha", Status: raft_pkg.MembershipStatusRemoved},
+			},
+		},
+	}
+	client := NewK8sControlClient(K8sControlDependencies{
+		Control: config.ConsoleControl{
+			K8s: config.ConsoleK8sControl{
+				Namespace:      "skytree-local",
+				ServiceName:    "skytree-headless",
+				RaftPort:       8080,
+				GRPCPort:       8091,
+				RequestTimeout: time.Second,
+				JoinTimeout:    time.Second,
+			},
+		},
+		BaseCluster:  config.Cluster{GRPC: config.GRPC{AllowInsecure: true}},
+		ClusterState: state,
+		Membership:   membership,
+		Traffic:      tracker,
+	})
+	client.listPodsFn = func(context.Context) ([]k8sPod, error) {
+		return []k8sPod{
+			{
+				Metadata: k8sObjectMeta{Name: "skytree-1", Namespace: "skytree-local"},
+				Status: k8sPodStatus{
+					Phase: "Running",
+					PodIP: "10.0.0.2",
+					Conditions: []k8sPodCondition{
+						{Type: "Ready", Status: "True"},
+					},
+				},
+			},
+		}, nil
+	}
+
+	result, err := client.RunClusterNodeAction(context.Background(), "skytree-1", "decommission")
+	if err != nil {
+		t.Fatalf("RunClusterNodeAction returned error: %v", err)
+	}
+	if result == nil || result.Status != "decommissioned" {
+		t.Fatalf("unexpected action result: %+v", result)
+	}
+	if got := tracker.NodeTrafficState(2); got != cluster_pkg.TrafficStateDraining {
+		t.Fatalf("traffic state = %s, want %s", got, cluster_pkg.TrafficStateDraining)
+	}
+	if len(membership.removed) != 1 || membership.removed[0] != 2 {
+		t.Fatalf("removed membership calls = %#v, want [2]", membership.removed)
+	}
+	if len(state.removed) != 1 || state.removed[0] != 2 {
+		t.Fatalf("removed metadata calls = %#v, want [2]", state.removed)
+	}
 }
 
 var _ = api.ConsoleCandidateNode{}

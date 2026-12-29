@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"fmt"
 	"time"
 	"unicode/utf8"
@@ -8,6 +9,7 @@ import (
 	"github.com/BAN1ce/skyTree/config"
 	"github.com/BAN1ce/skyTree/internal/broker/client/rate"
 	"github.com/BAN1ce/skyTree/internal/broker/staterouter"
+	"github.com/BAN1ce/skyTree/internal/broker/willdelay"
 	"github.com/BAN1ce/skyTree/logger"
 	"github.com/BAN1ce/skyTree/pkg"
 	clientcap "github.com/BAN1ce/skyTree/pkg/brokerapi/clientcap"
@@ -142,6 +144,13 @@ func (i *InnerHandler) completeConnect(connectPacket *packets.Connect, conAck *p
 		return err
 	}
 
+	if i.client.clusterRuntimeConfig().Enable {
+		release, err := i.client.component.clientManager.beginConnect(i.client.getCtx(), i.client.getID())
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	setup := i.initializeConnectSetup(connectPacket)
 	sessionResp, err := i.acquireSessionForConnect(connectPacket, setup)
 	if err != nil {
@@ -152,9 +161,16 @@ func (i *InnerHandler) completeConnect(connectPacket *packets.Connect, conAck *p
 		i.logConnectFailure(connectPacket, "apply_owner_token", err)
 		return err
 	}
+	if sessionResp.OpenSession != nil && sessionResp.OpenSession.GetSession() != nil {
+		i.client.setStateEpoch(sessionResp.OpenSession.GetSession().GetStateEpoch())
+	}
 	i.closePreviousSessionOwner(sessionResp.Takeover, sessionResp.OpenSession)
-	i.deletePendingWillDelayTask()
-	i.cleanupCleanStartState(connectPacket)
+	fresh := setup.sessionExpiryInterval == 0 && sessionResp.FreshTemporaryActivation()
+	i.deletePendingWillDelayTask(fresh)
+	// 新会话的 ACTIVATE 已在订阅锁内清理残留索引，无需再提交 DeleteClient。
+	if !fresh {
+		i.cleanupCleanStartState(connectPacket, sessionResp)
+	}
 	i.registerClientConnection()
 	i.prepareConnectedClientRuntime(connectPacket)
 	i.setupPublishBucket(connectPacket)
@@ -169,10 +185,43 @@ func (i *InnerHandler) completeConnect(connectPacket *packets.Connect, conAck *p
 		return err
 	}
 	i.logConnectSuccess(connectPacket, sessionResp.OpenSession)
+	i.notifyClientOnline(connectPacket)
+	if i.client.component != nil && i.client.component.plugin != nil {
+		i.client.component.plugin.DoClientOnline(i.client.getID())
+	}
 	i.UpdateClientAliveTime()
 	i.restoreSessionAfterConnAck(connectPacket, sessionResp.OpenSession)
 	i.client.StartClientDeliveryRunner()
 	return nil
+}
+
+// notifyClientOnline 在 CONNACK 成功后向生命周期观察者发出上线事件。
+// 协议字段取自 CONNECT 报文,连接字段取自已注册的 client。
+func (i *InnerHandler) notifyClientOnline(connectPacket *packets.Connect) {
+	if i == nil || i.client == nil || connectPacket == nil {
+		return
+	}
+	mgr := i.client.component.clientManager
+	if mgr == nil {
+		return
+	}
+	info := LifecycleInfo{
+		ClientID:   i.client.getID(),
+		Username:   i.client.Username,
+		KeepAlive:  connectPacket.KeepAlive,
+		ProtoVer:   connectPacket.ProtocolVersion,
+		ProtoName:  connectPacket.ProtocolName,
+		CleanStart: connectPacket.CleanStart,
+	}
+	if conn := i.client.GetConn(); conn != nil {
+		if addr := conn.RemoteAddr(); addr != nil {
+			info.RemoteAddr = addr.String()
+		}
+	}
+	if connectPacket.Properties != nil && connectPacket.Properties.SessionExpiryInterval != nil {
+		info.ExpiryInterval = *connectPacket.Properties.SessionExpiryInterval
+	}
+	mgr.NotifyOnline(info)
 }
 
 func (i *InnerHandler) logConnectFailure(connectPacket *packets.Connect, stage string, err error) {
@@ -292,12 +341,27 @@ func (i *InnerHandler) closePreviousSessionOwner(
 	if takeOverResp != nil && takeOverResp.GetPreviousOwnerExists() && takeOverResp.GetPreviousOwner() != nil {
 		prevOwner := takeOverResp.GetPreviousOwner()
 		logger.Logger.Info().Uint64("node", prevOwner.GetNodeID()).Str("id", i.client.ID).Msg("client exist in other node maybe")
-		if err := i.client.component.stateRouter.ClosePreviousOwner(i.client.getCtx(), staterouter.ClosePreviousOwnerRequest{
-			BrokerNodeID:  i.client.clusterRuntimeConfig().LocalNodeID,
-			ClientID:      i.client.getID(),
-			PreviousOwner: prevOwner,
-		}); err != nil {
-			logger.Logger.Error().Err(err).Str("client", i.client.metaString()).Msg("close old client error")
+		router := i.client.component.stateRouter
+		cfg := i.client.clusterRuntimeConfig()
+		req := staterouter.ClosePreviousOwnerRequest{BrokerNodeID: cfg.LocalNodeID, ClientID: i.client.getID(), PreviousOwner: prevOwner}
+		notify := func(ctx context.Context) {
+			if err := router.ClosePreviousOwner(ctx, req); err != nil {
+				logger.Logger.Error().Err(err).Msg("close old client error")
+			}
+		}
+		if !cfg.Enable {
+			notify(i.client.getCtx())
+		} else if prevOwner.GetNodeID() != cfg.LocalNodeID {
+			// 不在 CONNECT 等待远端关闭。并发饱和或通知失败时，由归属巡检补偿。
+			slots := i.client.component.clientManager.remoteCloseSlots
+			select {
+			case slots <- struct{}{}:
+				i.client.scheduleLifecycleTimerTask(0, func(ctx context.Context) {
+					defer func() { <-slots }()
+					notify(ctx)
+				})
+			default:
+			}
 		}
 		return
 	}
@@ -307,10 +371,16 @@ func (i *InnerHandler) closePreviousSessionOwner(
 }
 
 // deletePendingWillDelayTask 删除历史异常断开残留的延迟遗嘱任务。
-func (i *InnerHandler) deletePendingWillDelayTask() {
+func (i *InnerHandler) deletePendingWillDelayTask(fresh bool) {
 	// 客户端重连成功后，之前异常断开遗留的延迟遗嘱任务必须取消。
 	if i.client.component.willDelayCenter == nil {
 		return
+	}
+	// 遗嘱独立于会话存储，只有线性一致读确认不存在时才跳过删除。读失败仍走原路径。
+	if reader, ok := i.client.component.willDelayCenter.(willdelay.TaskReader); fresh && ok {
+		if pending, err := reader.HasTask(i.client.getCtx(), i.client.getID()); err == nil && !pending {
+			return
+		}
 	}
 	if err := i.client.component.willDelayCenter.DeleteTask(i.client.getCtx(), i.client.getID()); err != nil {
 		logger.Logger.Warn().
@@ -325,7 +395,7 @@ func (i *InnerHandler) deletePendingWillDelayTask() {
 }
 
 // cleanupCleanStartState 在 Clean Start 时清理旧订阅和离线投递状态。
-func (i *InnerHandler) cleanupCleanStartState(connectPacket *packets.Connect) {
+func (i *InnerHandler) cleanupCleanStartState(connectPacket *packets.Connect, acquired *staterouter.AcquireSessionResponse) {
 	if !connectPacket.CleanStart {
 		return
 	}
@@ -334,10 +404,15 @@ func (i *InnerHandler) cleanupCleanStartState(connectPacket *packets.Connect) {
 		BrokerNodeID: i.client.clusterRuntimeConfig().LocalNodeID,
 		ClientID:     i.client.getID(),
 		OwnerToken:   i.client.getOwnerToken(),
+		StateEpoch:   i.client.getStateEpoch(),
 	}); err != nil {
 		logger.Logger.Error().Err(err).Str("client", i.client.metaString()).Msg("failed to delete subscriptions for clean start")
 	}
-	i.client.deleteClientDeliveryState(i.client.getCtx(), "clean start")
+	// ACTIVATE/REPLACE 已在 CONNECT 返回前按 epoch 隔离旧队列。
+	// 此时按客户端 ID 清理会退役刚激活的新队列。仅无状态转换的路由需要兜底。
+	if acquired.Transition == nil {
+		i.client.deleteClientDeliveryState(i.client.getCtx(), "clean start")
+	}
 }
 
 // registerClientConnection 将当前连接注册到本地 client manager。
@@ -459,8 +534,14 @@ func (i *InnerHandler) restoreSessionAfterConnAck(connectPacket *packets.Connect
 	if connectPacket.CleanStart || openResp == nil || openResp.GetSession() == nil {
 		return
 	}
+	if i.client.getStateEpoch() == 0 {
+		i.client.setStateEpoch(openResp.GetSession().GetStateEpoch())
+	}
 	i.client.restoreIncomingQoS2FromSession(i.client.getCtx(), openResp.GetSession())
-	i.client.restoreOutgoingInflightFromSession(i.client.getCtx(), openResp.GetSession())
+	if err := i.client.restoreOutgoingInflightFromSession(i.client.getCtx(), openResp.GetSession()); err != nil {
+		logger.Logger.Warn().Err(err).Str("client", i.client.metaString()).Msg("closing client after corrupted outgoing session restore")
+		_ = i.client.close()
+	}
 }
 
 // handleConnectAdmission 运行连接准入回调并处理拒绝响应。
@@ -604,9 +685,6 @@ func (i *InnerHandler) validateConnectConfiguredLimits(connectPacket *packets.Co
 // capSessionExpiryInterval 按 broker 会话过期上限截断客户端请求值。
 func capSessionExpiryInterval(sessionExpiryInterval uint32, limits config.BrokerLimits) uint32 {
 	if limits.SessionExpiryMaxSeconds == 0 {
-		return sessionExpiryInterval
-	}
-	if sessionExpiryInterval == mqttNeverExpireSessionInterval {
 		return sessionExpiryInterval
 	}
 	if sessionExpiryInterval > limits.SessionExpiryMaxSeconds {

@@ -1,0 +1,118 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+
+      - name: Run CI gate
+        run: make ci
+
+  interop:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install MQTT client dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mosquitto-clients python3-venv
+          python3 -m venv .venv
+          .venv/bin/pip install paho-mqtt
+
+      - name: Run MQTT5 interop gate
+        env:
+          SKYTREE_MQTT5_INTEROP: "1"
+          SKYTREE_MQTT5_INTEROP_REQUIRED: "1"
+          SKYTREE_MQTT_HOST: 127.0.0.1
+          SKYTREE_MQTT_PORT: "1883"
+          SKYTREE_MQTT5_PAHO_SMOKE_CMD: .venv/bin/python scripts/paho_mqtt5_smoke.py
+          SKYTREE_MQTT5_INTEROP_START_CMD: docker compose -f deploy/docker/docker-compose.yml up -d --build
+        run: make test-mqtt5-interop
+
+      - name: Capture interop compose logs
+        if: always()
+        run: |
+          mkdir -p logs/interop
+          docker compose -f deploy/docker/docker-compose.yml ps > logs/interop/compose-ps.txt 2>&1 || true
+          docker compose -f deploy/docker/docker-compose.yml logs --no-color > logs/interop/compose.log 2>&1 || true
+
+      - name: Stop interop compose stack
+        if: always()
+        run: docker compose -f deploy/docker/docker-compose.yml down --remove-orphans
+
+      - name: Upload interop diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: interop-diagnostics
+          path: logs/**
+          if-no-files-found: ignore
+
+  release:
+    needs: [ci, interop]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the GitHub release
+      packages: write # push images to GHCR
+      id-token: write # cosign keyless signing via OIDC
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run GoReleaser
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

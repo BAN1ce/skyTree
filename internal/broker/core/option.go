@@ -1,6 +1,8 @@
 package core
 
 import (
+	"context"
+
 	"github.com/BAN1ce/skyTree/internal/broker/client"
 	"github.com/BAN1ce/skyTree/internal/broker/delivery"
 	delivery_notify "github.com/BAN1ce/skyTree/internal/broker/delivery/notify"
@@ -10,6 +12,7 @@ import (
 	"github.com/BAN1ce/skyTree/internal/broker/willdelay"
 	"github.com/BAN1ce/skyTree/internal/facade"
 	store "github.com/BAN1ce/skyTree/pkg/brokerapi/persistence"
+	brokerpublish "github.com/BAN1ce/skyTree/pkg/brokerapi/publish"
 	"github.com/BAN1ce/skyTree/pkg/brokerapi/session"
 	"github.com/BAN1ce/skyTree/pkg/brokerapi/subscription"
 	"github.com/BAN1ce/skyTree/pkg/cluster"
@@ -48,6 +51,14 @@ func WithClusterController(controller cluster.State) Option {
 func WithClientDeliveryEvent(ev delivery_notify.ClientDeliveryEvent) Option {
 	return func(b *Broker) {
 		b.delivery.event = ev
+	}
+}
+
+func WithDeliveryPublisher(publisher interface {
+	Publish(ctx context.Context, msg *brokerpublish.Message) error
+}) Option {
+	return func(b *Broker) {
+		b.delivery.publisher = publisher
 	}
 }
 

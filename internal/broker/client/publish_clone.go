@@ -8,7 +8,7 @@ func clonePublishForLiveDelivery(p *packets.Publish) *packets.Publish {
 		return nil
 	}
 	out.Duplicate = false
-	out.Retain = false
+	// RETAIN 由每个订阅的 RAP 决定，路由前必须保留发布者的原值。
 	return out
 }
 

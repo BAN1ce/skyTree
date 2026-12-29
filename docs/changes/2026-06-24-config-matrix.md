@@ -18,10 +18,20 @@
 | `default` | 基础合法性校验 |
 | `beta` | 额外禁止 `cluster.grpc.allow_insecure=true` |
 
-## K8s 目录映射
+## Broker 连接防护
 
-| 目录 | 用途 |
+| 字段 | 环境变量 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `broker.connection_establishment_timeout` | `BROKER_CONNECTION_ESTABLISHMENT_TIMEOUT` | `30s` | 成功 CONNACK 前的绝对 MQTT 读取时限；WebSocket HTTP 握手阶段使用独立的同值时限 |
+| `broker.max_connections` | `BROKER_MAX_CONNECTIONS` | `50000` | 当前进程所有 listener 共享的原始连接上限，包含 TLS 和 WebSocket 握手中的连接 |
+
+## 部署目录映射
+
+维护中的部署路径是 docker-compose（`deploy/k8s/*` 目录已不存在，不要再引用）：
+
+| 目录 / 文件 | 用途 |
 | --- | --- |
-| `deploy/k8s/local` | 本地 smoke / 开发验收 |
-| `deploy/k8s/beta` | beta 标准模板 |
-| `deploy/k8s/stress` | 压测模板 |
+| `deploy/docker/docker-compose.yml` | 标准三节点集群（haproxy + 3 节点 + Scylla），`make docker-up` 入口 |
+| `deploy/docker/config/skytree.cluster.yaml` | 集群节点配置模板 |
+| `deploy/docker/haproxy.cfg` | 网关 / 负载均衡配置 |
+| `deploy/ecs/` | 单机 ECS 部署参考 |

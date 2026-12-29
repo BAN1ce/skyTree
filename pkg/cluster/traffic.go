@@ -35,10 +35,16 @@ type TrafficController interface {
 	NodeTrafficStatus(nodeID uint64) NodeTrafficStatus
 }
 
+// DefaultSuspectRetryAfter is how long a node stays unroutable after a
+// transient RPC failure. There is no activation loop in Compose (and K8s
+// only re-activates on join), so Suspect would otherwise last forever.
+const DefaultSuspectRetryAfter = 2 * time.Second
+
 type TrafficTracker struct {
-	mu           sync.RWMutex
-	statuses     map[uint64]NodeTrafficStatus
-	routeUnknown bool
+	mu                sync.RWMutex
+	statuses          map[uint64]NodeTrafficStatus
+	routeUnknown      bool
+	SuspectRetryAfter time.Duration
 }
 
 func NewTrafficTracker() *TrafficTracker {
@@ -77,7 +83,21 @@ func (t *TrafficTracker) CanRouteToNode(nodeID uint64) bool {
 	if !status.Tracked {
 		return t.routeUnknown
 	}
-	return status.State == TrafficStateReady
+	if status.State == TrafficStateReady {
+		return true
+	}
+	// Half-open after a cooldown so a recovered peer can accept traffic again.
+	if status.State == TrafficStateSuspect && !status.LastFailure.IsZero() && time.Since(status.LastFailure) >= t.suspectRetryAfter() {
+		return true
+	}
+	return false
+}
+
+func (t *TrafficTracker) suspectRetryAfter() time.Duration {
+	if t != nil && t.SuspectRetryAfter > 0 {
+		return t.SuspectRetryAfter
+	}
+	return DefaultSuspectRetryAfter
 }
 
 func (t *TrafficTracker) SetNodeState(nodeID uint64, state TrafficState, reason string) {

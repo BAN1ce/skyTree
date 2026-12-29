@@ -1,14 +1,55 @@
 package statemachine
 
 import (
-	"strings"
+	"bytes"
 	"testing"
 
 	"github.com/BAN1ce/skyTree/logger"
 	"github.com/BAN1ce/skyTree/proto/proto_session"
+	"google.golang.org/protobuf/proto"
 )
 
-func TestUpdateReturnsOpenSessionBusinessError(t *testing.T) {
+func TestUpdateAcquireReturnsNonBlockingTransitionNotification(t *testing.T) {
+	logger.LoadForTest()
+	sm := NewStateMachine()
+
+	acquire := &proto_session.AcquireSessionStateForConnectRequest{
+		ClientID: "c1", NowUnixNano: 100,
+		Owner: &proto_session.SessionOwner{
+			ClientID: "c1", NodeID: 1, OwnerToken: "owner-1", Online: true,
+		},
+	}
+	data, err := EncodeRequest(
+		proto_session.SessionRequestType_ACQUIRE_SESSION_STATE_FOR_CONNECT,
+		"c1",
+		1,
+		acquire,
+	)
+	if err != nil {
+		t.Fatalf("encode acquire: %v", err)
+	}
+	result, err := sm.Update(data)
+	if err != nil {
+		t.Fatalf("update acquire: %v", err)
+	}
+	response := &proto_session.AcquireSessionStateForConnectResponse{}
+	if err := proto.Unmarshal(result.Data, response); err != nil {
+		t.Fatalf("unmarshal acquire: %v", err)
+	}
+	if response.GetSession().GetStateEpoch() != 1 {
+		t.Fatalf("unexpected acquire response: %+v", response)
+	}
+	if response.GetTransition() == nil || response.GetTransition().GetOwnerToken() != "owner-1" {
+		t.Fatalf("missing derived-state notification: %+v", response.GetTransition())
+	}
+
+	var snapshot bytes.Buffer
+	if err := sm.SaveSnapshot(&snapshot, nil, nil); err != nil {
+		t.Fatalf("save snapshot: %v", err)
+	}
+}
+
+func TestUpdateDoesNotFailOnOpenSessionRequestType(t *testing.T) {
 	logger.LoadForTest()
 
 	sm := NewStateMachine()
@@ -22,16 +63,12 @@ func TestUpdateReturnsOpenSessionBusinessError(t *testing.T) {
 		t.Fatalf("encode request: %v", err)
 	}
 
-	_, err = sm.Update(data)
-	if err == nil {
-		t.Fatal("expected business error for empty client id")
-	}
-	if !strings.Contains(err.Error(), "client id") {
-		t.Fatalf("unexpected error: %v", err)
+	if _, err = sm.Update(data); err != nil {
+		t.Fatalf("unknown request type must not fail Update: %v", err)
 	}
 }
 
-func TestUpdateReturnsTakeOverOwnerBusinessError(t *testing.T) {
+func TestUpdateDoesNotFailOnTakeOverOwnerRequestType(t *testing.T) {
 	logger.LoadForTest()
 
 	sm := NewStateMachine()
@@ -45,12 +82,8 @@ func TestUpdateReturnsTakeOverOwnerBusinessError(t *testing.T) {
 		t.Fatalf("encode request: %v", err)
 	}
 
-	_, err = sm.Update(data)
-	if err == nil {
-		t.Fatal("expected business error for missing owner")
-	}
-	if !strings.Contains(err.Error(), "owner") {
-		t.Fatalf("unexpected error: %v", err)
+	if _, err = sm.Update(data); err != nil {
+		t.Fatalf("unknown request type must not fail Update: %v", err)
 	}
 }
 

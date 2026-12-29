@@ -9,19 +9,29 @@ import (
 	"github.com/BAN1ce/skyTree/proto/proto_topic"
 )
 
+// ClientManager 是共享订阅策略对在线客户端索引的最小依赖。
+//
+// 单机或无 session owner resolver 场景下，strategy 通过它判断候选 client 是否仍在线。
 type ClientManager interface {
 	ReadClient(id string) (interface{}, bool)
 }
 
+// SubCenter 提供共享订阅策略所需的订阅读取能力。
+//
+// 该接口只包含成员查询和 client 订阅查询，避免 domain 层依赖完整 subscription.Center。
 type SubCenter interface {
 	GetShareGroupMembers(ctx context.Context, req *proto_topic.GetShareGroupMembersRequest) (*proto_topic.GetShareGroupMembersResponse, error)
 	GetClientSubscriptions(ctx context.Context, req *proto_topic.GetClientSubscriptionsRequest) (*proto_topic.GetClientSubscriptionsResponse, error)
 }
 
+// SessionOwnerResolver 读取 client 当前 session owner，用于跨节点判断共享订阅成员是否在线。
 type SessionOwnerResolver interface {
 	GetSessionOwners(ctx context.Context, request *proto_session.ReadSessionOwnersRequest) (*proto_session.ReadSessionOwnersResponse, error)
 }
 
+// ResolvedClientOptions 是共享任务分配给某个 client 后的最终投递参数。
+//
+// 这些参数来自该 client 当前仍有效的共享订阅，而不是任务创建时的旧快照。
 type ResolvedClientOptions struct {
 	DeliveryQoS         int
 	SubscriptionIDsJSON string
@@ -29,6 +39,9 @@ type ResolvedClientOptions struct {
 	RAP                 bool
 }
 
+// OnlineShareGroupMember 表示当前可接收共享任务的在线成员。
+//
+// OwnerNodeID 用于后续唤醒正确节点上的 client delivery runner。
 type OnlineShareGroupMember struct {
 	ShareGroup  string
 	ClientID    string
@@ -36,11 +49,17 @@ type OnlineShareGroupMember struct {
 	OwnerNodeID uint64
 }
 
+// SharedDeliveryStrategy 负责共享订阅任务的候选选择和投递参数解析。
+//
+// 它不修改任务状态、不写 delivery task，只提供 consumer 分配任务前需要的决策输入。
 type SharedDeliveryStrategy interface {
 	OnlineCandidates(ctx context.Context, cmd AssignTaskCommand) ([]*OnlineShareGroupMember, error)
 	ResolveClientOptions(ctx context.Context, cmd ResolveClientOptionsCommand) (ResolvedClientOptions, bool, error)
 }
 
+// sharedDeliveryStrategy 是 SharedDeliveryStrategy 的默认实现。
+//
+// 它组合 subcenter、session owner 和本地 client manager，优先使用 session owner 判断跨节点在线状态。
 type sharedDeliveryStrategy struct {
 	subCenter            SubCenter
 	sessionOwnerResolver SessionOwnerResolver

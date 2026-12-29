@@ -11,17 +11,8 @@ import (
 
 // Periodic in-flight commit of downlink delivery progress.
 //
-// The QoS1 replay cursor and the QoS2/retained outgoing unfinished messages are otherwise only
-// persisted to the session store at graceful disconnect (SaveOfflineState). On an unexpected
-// crash that snapshot is missing, so on reconnect the broker could replay from a stale position
-// and produce a large burst of redelivered messages. Committing the same progress periodically
-// (every OutgoingCommitInterval, or every OutgoingCommitMaxAcks terminal ACKs) bounds the
-// post-crash replay window to a single commit period.
-//
-// The commit covers both QoS classes: QoS1 via the replay cursor (position replay) and
-// QoS2/retained via the unfinished entries (stage-accurate restore by PacketID + state). The
-// QoS2/retained set is bounded by the downlink Receive Maximum window, so the committed payload
-// stays small even at high throughput.
+// 在线定期保存 QoS 1/2 的报文标识和握手阶段，断开时再保存最终状态。
+// 断开前进程意外退出时，只能恢复最近一次成功提交的快照。
 
 // recordOutgoingTerminalAcks counts downlink terminal ACKs (QoS1 PUBACK / QoS2 PUBCOMP) and
 // triggers a count-based commit once OutgoingCommitMaxAcks is reached.
@@ -63,17 +54,36 @@ func (c *Client) maybeCommitOutgoingProgress() {
 	if c == nil {
 		return
 	}
+	lifecycleCtx := c.brokerLifecycleContext()
+	select {
+	case <-lifecycleCtx.Done():
+		return
+	default:
+	}
 	if !c.outgoingCommitInFlight.CompareAndSwap(false, true) {
 		return
 	}
-	go c.commitOutgoingProgressToSession()
+	var wg interface {
+		Add(int)
+		Done()
+	}
+	if c.component != nil && c.component.backgroundTaskWG != nil {
+		wg = c.component.backgroundTaskWG
+		wg.Add(1)
+	}
+	go func() {
+		if wg != nil {
+			defer wg.Done()
+		}
+		c.commitOutgoingProgressToSession(lifecycleCtx)
+	}()
 }
 
 // commitOutgoingProgressToSession snapshots the current downlink progress and writes it to the
 // session store. It runs in its own goroutine and never blocks the ACK path. On success it reduces
 // the pending-ack counter by the amount observed at snapshot time, so ACKs that arrive during the
 // write are preserved for the next commit.
-func (c *Client) commitOutgoingProgressToSession() {
+func (c *Client) commitOutgoingProgressToSession(baseCtx context.Context) {
 	defer c.outgoingCommitInFlight.Store(false)
 
 	if c == nil || c.component == nil || c.component.sessionCenter == nil {
@@ -93,15 +103,22 @@ func (c *Client) commitOutgoingProgressToSession() {
 		unfinished = make([]*proto_session.UnfinishedMessage, 0)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	if baseCtx == nil {
+		baseCtx = c.brokerLifecycleContext()
+	}
+	select {
+	case <-baseCtx.Done():
+		return
+	default:
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, 3*time.Second)
 	defer cancel()
 
 	if err := c.component.sessionCenter.CommitOutgoingProgress(ctx, &proto_session.CommitOutgoingProgressRequest{
-		ClientID:             clientID,
-		UnfinishedMessages:   unfinished,
-		OutgoingReplayCursor: c.collectOutgoingReplayCursor(),
-		OwnerToken:           c.getOwnerToken(),
-		NowUnixNano:          time.Now().UnixNano(),
+		ClientID:           clientID,
+		UnfinishedMessages: unfinished,
+		OwnerToken:         c.getOwnerToken(),
+		NowUnixNano:        time.Now().UnixNano(),
 	}); err != nil {
 		logger.Logger.Debug().
 			Err(err).
@@ -112,4 +129,14 @@ func (c *Client) commitOutgoingProgressToSession() {
 
 	c.lastOutgoingCommitUnixNano.Store(time.Now().UnixNano())
 	c.outgoingAcksSinceCommit.Add(-acks)
+}
+
+func (c *Client) flushOutgoingProgressBeforeClose(baseCtx context.Context) {
+	if c == nil || !c.hasPendingOutgoingCommit() {
+		return
+	}
+	if !c.outgoingCommitInFlight.CompareAndSwap(false, true) {
+		return
+	}
+	c.commitOutgoingProgressToSession(baseCtx)
 }

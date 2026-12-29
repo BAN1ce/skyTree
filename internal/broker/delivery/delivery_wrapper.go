@@ -10,6 +10,10 @@ import (
 	"github.com/google/uuid"
 )
 
+// deliveryTaskIDNamespace is a fixed UUID used to derive a deterministic TaskID
+// from (clientID, stateEpoch, messageID) so a retried append maps to the same row.
+var deliveryTaskIDNamespace = uuid.MustParse("6b1f2c9e-3c4a-5d70-8e1f-0a2b3c4d5e6f")
+
 const defaultDeliveryStoreTimeout = 10 * time.Second
 
 type DeliveryPersistence struct {
@@ -86,47 +90,65 @@ func (p *DeliveryPersistence) SaveMessagePayload(ctx context.Context, ts time.Ti
 	return message.MessageID, nil
 }
 
-// AppendDeliveryTask appends one delivery task.
-func (p *DeliveryPersistence) AppendDeliveryTask(ctx context.Context, task broker_store.DeliveryTask) (uuid.UUID, bool, error) {
-	if task.TaskID == uuid.Nil {
-		taskID, err := uuid.NewV7()
-		if err != nil {
-			return uuid.Nil, false, err
-		}
-		task.TaskID = taskID
+// AppendDeliveryTask 为指定逻辑 session 追加一个 delivery task，并透传明确的原子入队结果。
+func (p *DeliveryPersistence) AppendDeliveryTask(
+	ctx context.Context,
+	task broker_store.DeliveryTask,
+) (uuid.UUID, broker_store.DeliveryAppendStatus, error) {
+	if err := assignDeterministicDeliveryTaskID(&task); err != nil {
+		return uuid.Nil, 0, err
+	}
+	if err := assignDeliveryTaskTimestamp(&task); err != nil {
+		return uuid.Nil, 0, err
 	}
 	innerCtx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
-	inserted, err := p.store.AppendDeliveryTask(innerCtx, task)
+	status, err := p.store.AppendDeliveryTask(innerCtx, task)
 	if err != nil {
-		return uuid.Nil, false, err
+		return uuid.Nil, 0, err
 	}
-	return task.TaskID, inserted, nil
+	return task.TaskID, status, nil
 }
 
-func (p *DeliveryPersistence) ReadDeliveryCursor(ctx context.Context, clientID string) (*broker_store.DeliveryCursor, error) {
+// ReadDeliveryCursor 读取 expectedStateEpoch 对应的 cursor，旧 runner 不得读取新 session 状态。
+func (p *DeliveryPersistence) ReadDeliveryCursor(
+	ctx context.Context,
+	request broker_store.DeliveryCursorReadRequest,
+) (*broker_store.DeliveryCursor, error) {
 	innerCtx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
-	return p.store.ReadDeliveryCursor(innerCtx, clientID)
+	return p.store.ReadDeliveryCursor(innerCtx, request)
 }
 
-func (p *DeliveryPersistence) AdvanceDeliveryCursor(ctx context.Context, cursor broker_store.DeliveryCursor) error {
+// AdvanceDeliveryCursor 仅以 cursor.StateEpoch 作为 fence 推进 cursor。
+func (p *DeliveryPersistence) AdvanceDeliveryCursor(
+	ctx context.Context,
+	cursor broker_store.DeliveryCursor,
+) error {
 	innerCtx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
-	_, err := p.store.AdvanceDeliveryCursor(innerCtx, cursor)
-	return err
+	applied, err := p.store.AdvanceDeliveryCursor(innerCtx, cursor)
+	if err != nil || applied {
+		return err
+	}
+	cur, err := p.store.ReadDeliveryCursor(innerCtx, broker_store.DeliveryCursorReadRequest{ClientID: cursor.ClientID, ExpectedStateEpoch: cursor.StateEpoch})
+	if err != nil {
+		return err
+	}
+	if cur == nil || cur.AckSeq < cursor.AckSeq {
+		return fmt.Errorf("delivery cursor not committed: %d", cursor.AckSeq)
+	}
+	return nil
 }
 
-func (p *DeliveryPersistence) ReadDeliveryTasks(ctx context.Context, clientID string, lastTS time.Time, lastTaskID uuid.UUID, limit int) ([]*broker_store.DeliveryTask, error) {
+// ReadDeliveryTasks 读取 expectedStateEpoch 内指定 cursor 之后的 task。
+func (p *DeliveryPersistence) ReadDeliveryTasks(
+	ctx context.Context,
+	request broker_store.DeliveryReadRequest,
+) ([]*broker_store.DeliveryTask, error) {
 	innerCtx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
-	return p.store.ReadDeliveryTasks(innerCtx, clientID, lastTS, lastTaskID, limit)
-}
-
-func (p *DeliveryPersistence) DeliveryTaskExists(ctx context.Context, clientID string, messageID uuid.UUID) (bool, error) {
-	innerCtx, cancel := context.WithTimeout(ctx, p.timeout)
-	defer cancel()
-	return p.store.DeliveryTaskExists(innerCtx, clientID, messageID)
+	return p.store.ReadDeliveryTasks(innerCtx, request)
 }
 
 func (p *DeliveryPersistence) LoadMessagePayload(ctx context.Context, messageID uuid.UUID) ([]byte, error) {
@@ -151,4 +173,53 @@ func (p *DeliveryPersistence) DeleteClientSharedTasks(ctx context.Context, clien
 		return nil
 	}
 	return deleter.DeleteClientSharedDeliveryTasks(innerCtx, clientID, shareGroup)
+}
+
+// assignDeterministicDeliveryTaskID sets TaskID from clientID, StateEpoch, and
+// MessageID when the caller has not already supplied one. Delivery appends are
+// at-least-once: a retried publish or a retried store write must address the
+// same primary key, so the identifier cannot be a freshly generated UUIDv7.
+func assignDeterministicDeliveryTaskID(task *broker_store.DeliveryTask) error {
+	if task == nil {
+		return fmt.Errorf("delivery task is nil")
+	}
+	if task.TaskID != uuid.Nil {
+		return nil
+	}
+	if task.ClientID == "" || task.MessageID == uuid.Nil {
+		return fmt.Errorf("client ID and message ID are required to derive a deterministic task ID")
+	}
+	task.TaskID = deterministicDeliveryTaskID(task.ClientID, task.StateEpoch, task.MessageID)
+	return nil
+}
+
+// assignDeliveryTaskTimestamp sets the clustering timestamp used as part of the
+// task primary key. When MessageID is UUIDv7, the timestamp is taken from that
+// ID so a retry cannot move the row by supplying a new wall clock. Otherwise the
+// caller must provide TS; there is no hidden time.Now default.
+func assignDeliveryTaskTimestamp(task *broker_store.DeliveryTask) error {
+	if task == nil {
+		return fmt.Errorf("delivery task is nil")
+	}
+	if ts, ok := timeFromUUIDv7(task.MessageID); ok {
+		task.TS = ts
+		return nil
+	}
+	if task.TS.IsZero() {
+		return fmt.Errorf("delivery task timestamp is required when message ID is not UUIDv7")
+	}
+	return nil
+}
+
+func deterministicDeliveryTaskID(clientID string, stateEpoch uint64, messageID uuid.UUID) uuid.UUID {
+	name := fmt.Sprintf("%s/%d/%s", clientID, stateEpoch, messageID.String())
+	return uuid.NewSHA1(deliveryTaskIDNamespace, []byte(name))
+}
+
+func timeFromUUIDv7(id uuid.UUID) (time.Time, bool) {
+	if id == uuid.Nil || id.Version() != 7 {
+		return time.Time{}, false
+	}
+	ms := int64(id[0])<<40 | int64(id[1])<<32 | int64(id[2])<<24 | int64(id[3])<<16 | int64(id[4])<<8 | int64(id[5])
+	return time.UnixMilli(ms).UTC(), true
 }

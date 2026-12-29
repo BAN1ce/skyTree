@@ -2,18 +2,22 @@ package auth
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"os"
 	"sync"
 	"time"
 
+	"github.com/BAN1ce/skyTree/config"
 	"github.com/BAN1ce/skyTree/logger"
 	"github.com/BAN1ce/skyTree/pkg/metric"
 	packets "github.com/BAN1ce/skyTree/pkg/mqtt5"
 	proto_auth "github.com/BAN1ce/skyTree/proto/proto_auth"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/connectivity"
-	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
 )
 
@@ -21,19 +25,24 @@ import (
 type GRPCProvider struct {
 	endpoint string
 	timeout  time.Duration
+	tlsCfg   config.TLS
 	mu       sync.RWMutex
 	conn     *grpc.ClientConn
 	client   proto_auth.AuthServiceClient
 }
 
 // NewGRPCProvider 创建gRPC认证提供者
-func NewGRPCProvider(endpoint string, timeoutSeconds int) (*GRPCProvider, error) {
+func NewGRPCProvider(endpoint string, timeoutSeconds int, tlsCfg config.TLS) (*GRPCProvider, error) {
 	validTimeout := ValidateTimeout(timeoutSeconds)
 	timeout := time.Duration(validTimeout) * time.Second
 
+	if !tlsCfg.Enabled {
+		return nil, fmt.Errorf("grpc auth provider requires tls.enabled=true")
+	}
 	provider := &GRPCProvider{
 		endpoint: endpoint,
 		timeout:  timeout,
+		tlsCfg:   tlsCfg,
 	}
 
 	// 尝试建立连接
@@ -63,9 +72,12 @@ func (p *GRPCProvider) connect(ctx context.Context) error {
 		p.client = nil
 	}
 
-	// 建立连接
+	transportCreds, err := grpcAuthTransportCredentials(p.tlsCfg)
+	if err != nil {
+		return err
+	}
 	conn, err := grpc.NewClient(p.endpoint,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithTransportCredentials(transportCreds),
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{
 			Time:                10 * time.Second,
 			Timeout:             3 * time.Second,
@@ -79,6 +91,32 @@ func (p *GRPCProvider) connect(ctx context.Context) error {
 	p.conn = conn
 	p.client = proto_auth.NewAuthServiceClient(conn)
 	return nil
+}
+
+func grpcAuthTransportCredentials(cfg config.TLS) (credentials.TransportCredentials, error) {
+	if !cfg.Enabled {
+		return nil, fmt.Errorf("grpc auth provider requires tls.enabled=true")
+	}
+	certPool := x509.NewCertPool()
+	rawCA, err := os.ReadFile(cfg.CAFile)
+	if err != nil {
+		return nil, fmt.Errorf("read grpc auth ca_file failed: %w", err)
+	}
+	if !certPool.AppendCertsFromPEM(rawCA) {
+		return nil, fmt.Errorf("grpc auth ca_file contains no PEM certificates")
+	}
+	tlsConfig := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		RootCAs:    certPool,
+	}
+	if cfg.CertFile != "" || cfg.KeyFile != "" {
+		cert, err := tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("load grpc auth client certificate failed: %w", err)
+		}
+		tlsConfig.Certificates = []tls.Certificate{cert}
+	}
+	return credentials.NewTLS(tlsConfig), nil
 }
 
 // getClient 获取gRPC客户端，如果连接不存在则尝试重连

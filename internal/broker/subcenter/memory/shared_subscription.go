@@ -16,6 +16,8 @@ func (t *MemorySubCenter) GetShareGroupMembers(ctx context.Context, req *proto2.
 	if shareGroup == "" {
 		return &proto2.GetShareGroupMembersResponse{Members: []*proto2.ShareGroupMember{}}, nil
 	}
+	t.stateMux.RLock()
+	defer t.stateMux.RUnlock()
 
 	// 使用 clientID + topicFilter 去重，避免同一成员被多个分片重复返回。
 	memberMap := make(map[string]*proto2.ShareGroupMember)
@@ -28,6 +30,10 @@ func (t *MemorySubCenter) GetShareGroupMembers(ctx context.Context, req *proto2.
 		shard.mux.RLock()
 		// 遍历当前分片内的所有客户端订阅。
 		for clientID, subTopics := range shard.sub.clients.Clients {
+			state := t.clientStates[clientID]
+			if state == nil || !state.active {
+				continue
+			}
 			if subTopics == nil {
 				continue
 			}
@@ -55,6 +61,7 @@ func (t *MemorySubCenter) GetShareGroupMembers(ctx context.Context, req *proto2.
 					memberMap[key] = &proto2.ShareGroupMember{
 						ClientID:    clientID,
 						TopicFilter: actualTopicFilter,
+						StateEpoch:  state.stateEpoch,
 					}
 				}
 			}

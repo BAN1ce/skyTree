@@ -156,7 +156,7 @@ func TestBuildDeliveryMetadataStore_SingleNodeBadgerWorks(t *testing.T) {
 	}
 }
 
-func TestBuildMessagePayloadStore_ScyllaAliasReusesCQLPath(t *testing.T) {
+func TestBuildMessagePayloadStore_ScyllaUsesCQLPayloadStore(t *testing.T) {
 	cfg := config.AppConfig{
 		Storage: config.Store{
 			Default: config.KeyStoreTypeRedis,
@@ -176,7 +176,7 @@ func TestBuildMessagePayloadStore_ScyllaAliasReusesCQLPath(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected error")
 	}
-	if !strings.Contains(err.Error(), "cassandra hosts is empty") {
+	if !strings.Contains(err.Error(), "cql hosts is empty") {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
@@ -224,7 +224,7 @@ func TestBuildClientDeliveryStore_SingleNodeBadgerRoundTrip(t *testing.T) {
 		t.Fatalf("SaveMessagePayload error: %v", err)
 	}
 
-	inserted, err := s.AppendDeliveryTask(ctx, brokerstore.DeliveryTask{
+	status, err := s.AppendDeliveryTask(ctx, brokerstore.DeliveryTask{
 		TS:          now,
 		TaskID:      taskID,
 		ClientID:    "client-a",
@@ -234,11 +234,11 @@ func TestBuildClientDeliveryStore_SingleNodeBadgerRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppendDeliveryTask error: %v", err)
 	}
-	if !inserted {
-		t.Fatalf("AppendDeliveryTask inserted=false, want true")
+	if status != brokerstore.DeliveryAppendInserted {
+		t.Fatalf("AppendDeliveryTask status=%v, want inserted", status)
 	}
 
-	tasks, err := s.ReadDeliveryTasks(ctx, "client-a", time.Time{}, uuid.Nil, 10)
+	tasks, err := s.ReadDeliveryTasks(ctx, brokerstore.DeliveryReadRequest{ClientID: "client-a", Limit: 10})
 	if err != nil {
 		t.Fatalf("ReadDeliveryTasks error: %v", err)
 	}

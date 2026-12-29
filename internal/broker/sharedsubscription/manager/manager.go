@@ -25,7 +25,10 @@ const (
 	rollbackDelay    = 500 * time.Millisecond
 )
 
-// SharedSubscriptionManager manages shared subscription lifecycle and consumers
+// SharedSubscriptionManager 管理共享订阅 consumer 生命周期和客户端共享组状态。
+//
+// 它是 broker/core 与 sharedsubscription/consumer 之间的协调层，负责 online/offline/unsubscribe 回滚、
+// task appended 唤醒以及可选的 leader 续约。
 type SharedSubscriptionManager struct {
 	store         store.SharedSubscriptionStore
 	sessionCenter session.Center
@@ -55,15 +58,17 @@ type SharedSubscriptionManager struct {
 	wg          sync.WaitGroup
 }
 
+// clientSharedState 记录单个 client 当前参与的共享订阅组和 topic filter。
 type clientSharedState struct {
 	groups map[string]*shareGroupState
 }
 
+// shareGroupState 记录 client 在某个 share group 下仍有效的 topic filter。
 type shareGroupState struct {
 	topicFilters map[string]struct{}
 }
 
-// NewSharedSubscriptionManager creates a new shared subscription manager
+// NewSharedSubscriptionManager 创建共享订阅协调器。
 func NewSharedSubscriptionManager(
 	store store.SharedSubscriptionStore,
 	sessionCenter session.Center,
@@ -101,7 +106,7 @@ func NewSharedSubscriptionManager(
 	return m
 }
 
-// Start starts the manager
+// Start 启动共享订阅协调器。
 func (m *SharedSubscriptionManager) Start(ctx context.Context) error {
 	if m == nil {
 		return nil
@@ -214,55 +219,41 @@ func (m *SharedSubscriptionManager) OnClientOnline(ctx context.Context, clientID
 	return nil
 }
 
-// OnClientOffline handles client offline event
+// OnClientOffline 处理共享订阅成员离线事件。
+// 已 assigned 的任务保持永久绑定，离线事件不得触发 rollback 或重新选择其他成员；
+// 任务会保留在该成员的持久 delivery 队列中，等待其恢复连接后继续投递。
 func (m *SharedSubscriptionManager) OnClientOffline(ctx context.Context, clientID string) error {
-	// Get all share groups for this client
-	shareGroups, err := m.getClientShareGroups(ctx, clientID)
-	if err != nil {
-		logger.Logger.Warn().Err(err).Str("clientID", clientID).Msg("failed to get client share groups")
-	}
-
-	// Process each share group
-	for _, shareGroup := range shareGroups {
-		// Delay rollback to allow quick reconnect
-		shareGroup := shareGroup
-		m.runManaged(func(runCtx context.Context) {
-			m.delayedRollbackUnackedTasks(runCtx, clientID, shareGroup)
-		})
-
-		// Member information is automatically managed by SubCenter through unsubscription operations
-		// No need to unregister separately
-	}
-
+	// Assigned tasks remain permanently bound to this client and are recovered
+	// when its delivery runner becomes available again.
+	_ = ctx
+	_ = clientID
 	return nil
 }
 
-// OnClientUnsubscribe handles one shared-subscription unsubscribe without treating the whole client as offline.
+// OnClientUnsubscribe 记录一个共享订阅过滤器被取消。
+// 该操作只影响后续任务的候选集合，不回滚已经 assigned 给该客户端的历史任务。
 func (m *SharedSubscriptionManager) OnClientUnsubscribe(ctx context.Context, clientID string, shareGroup string, topicFilter string) error {
 	if shareGroup == "" || topicFilter == "" {
 		return fmt.Errorf("invalid shareGroup or topicFilter")
 	}
-	groupRemoved := m.forgetClientSharedTopicFilter(clientID, shareGroup, topicFilter)
-	if groupRemoved && m.store != nil && m.cursorStore != nil {
-		m.runManaged(func(runCtx context.Context) {
-			m.rollbackSvc.RollbackClientTasks(runCtx, domain.RollbackCommand{
-				ClientID:   clientID,
-				ShareGroup: shareGroup,
-				Reason:     "unsubscribe",
-			})
-		})
-	}
+	m.forgetClientSharedTopicFilter(clientID, shareGroup, topicFilter)
 	return nil
 }
 
-func (m *SharedSubscriptionManager) MarkTaskProcessed(ctx context.Context, shareGroup string, taskID uuid.UUID) error {
+// MarkTaskProcessed 使用当前客户端身份严格完成共享任务。
+// 存储层会校验任务处于 assigned 且 assignee 与 clientID 相同，防止其他成员误确认。
+func (m *SharedSubscriptionManager) MarkTaskProcessed(ctx context.Context, shareGroup string, taskID uuid.UUID, clientID string) error {
 	if m == nil || m.store == nil {
 		return nil
 	}
 	if shareGroup == "" || taskID == uuid.Nil {
 		return nil
 	}
-	return m.store.MarkShareGroupTaskProcessed(ctx, taskID, shareGroup)
+	assigned, ok := m.store.(store.AssignedSharedSubscriptionStore)
+	if !ok {
+		return fmt.Errorf("shared subscription store does not support durable assignment")
+	}
+	return assigned.CompleteAssignedShareGroupTask(ctx, taskID, shareGroup, clientID)
 }
 
 func (m *SharedSubscriptionManager) getClientShareGroups(ctx context.Context, clientID string) ([]string, error) {
@@ -419,7 +410,7 @@ func (m *SharedSubscriptionManager) getDeliveryCursor(ctx context.Context, clien
 	if m == nil || m.cursorStore == nil {
 		return &deliveryCursor{LastTS: time.Time{}, LastTaskID: uuid.Nil}, nil
 	}
-	cursor, err := m.cursorStore.ReadCursor(ctx, clientID)
+	cursor, err := m.cursorStore.ReadCursor(ctx, store.DeliveryCursorReadRequest{ClientID: clientID})
 	if err != nil {
 		return nil, err
 	}
