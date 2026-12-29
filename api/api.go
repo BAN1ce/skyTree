@@ -124,7 +124,8 @@ func (a *API) Start(ctx context.Context) error {
 
 	select {
 	case <-ctx.Done():
-		return a.Close(ctx)
+		// Cancellation starts the drain. Close applies the configured HTTP stop timeout.
+		return a.Close(context.WithoutCancel(ctx))
 	case err := <-errCh:
 		if err == nil || errors.Is(err, http.ErrServerClosed) || errors.Is(err, net.ErrClosed) {
 			return nil

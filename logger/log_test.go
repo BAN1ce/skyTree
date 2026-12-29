@@ -149,14 +149,19 @@ func TestLoggerConfigValidation(t *testing.T) {
 }
 
 func TestLoggerTimeFormat(t *testing.T) {
-	// 测试时间格式
-	now := time.Now()
-	timeStr := now.Format("2006-01-02T15:04:05.000000000Z07:00")
-
-	// 验证时间格式是否正确
-	assert.Contains(t, timeStr, "T")
-	assert.Contains(t, timeStr, "+") // 时区偏移
-	assert.Len(t, timeStr, 35)       // RFC3339Nano格式的长度
+	for _, tc := range []struct {
+		zone   *time.Location
+		suffix string
+	}{
+		{time.UTC, "Z"},
+		{time.FixedZone("east", 8*3600), "+08:00"},
+		{time.FixedZone("west", -7*3600), "-07:00"},
+	} {
+		t.Run(tc.zone.String(), func(t *testing.T) {
+			instant := time.Date(2026, 1, 2, 3, 4, 5, 123456789, tc.zone)
+			assert.Equal(t, "2026-01-02T03:04:05.123456789"+tc.suffix, instant.Format(zerolog.TimeFieldFormat))
+		})
+	}
 }
 
 func TestLoadWithHookFallsBackToDefaultLevelWhenInvalid(t *testing.T) {
