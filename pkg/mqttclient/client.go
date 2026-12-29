@@ -326,18 +326,21 @@ func (c *client) writePacket(ctx context.Context, packet mqtt5.Packet) error {
 	if closed || writer == nil || conn == nil {
 		return errClientNotConnected
 	}
-	if err := setWriteDeadline(ctx, conn); err != nil {
-		return err
-	}
 
 	cp := mqtt5.NewControlPacket(packet.PacketType())
 	cp.SetPacket(packet)
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	if _, err := writer.Write(cp); err != nil {
-		return err
+	// Deadlines belong to the connection. Scope them to this write while
+	// holding writeMu so a queued packet cannot change an active write.
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := conn.SetWriteDeadline(deadline); err != nil {
+			return fmt.Errorf("set write deadline: %w", err)
+		}
+		defer conn.SetWriteDeadline(time.Time{})
 	}
-	return nil
+	_, err := writer.Write(cp)
+	return err
 }
 
 func writeControlPacket(conn net.Conn, packet mqtt5.Packet) error {
@@ -437,15 +440,6 @@ func setDeadline(ctx context.Context, conn net.Conn) error {
 	if deadline, ok := ctx.Deadline(); ok {
 		if err := conn.SetDeadline(deadline); err != nil {
 			return fmt.Errorf("set connection deadline: %w", err)
-		}
-	}
-	return nil
-}
-
-func setWriteDeadline(ctx context.Context, conn net.Conn) error {
-	if deadline, ok := ctx.Deadline(); ok {
-		if err := conn.SetWriteDeadline(deadline); err != nil {
-			return fmt.Errorf("set write deadline: %w", err)
 		}
 	}
 	return nil
