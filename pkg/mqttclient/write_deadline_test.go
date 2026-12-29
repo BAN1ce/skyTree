@@ -22,7 +22,7 @@ func TestPublishDeadlineDoesNotExpireNextPing(t *testing.T) {
 			local, peer := net.Pipe()
 			defer local.Close()
 			defer peer.Close()
-			c := &client{conn: local, writer: wire.NewWriter(local, wire.EncodeOptions{})}
+			c := &client{writeGate: make(chan struct{}, 1), conn: local, writer: wire.NewWriter(local, wire.EncodeOptions{})}
 			// Bound the test even if the publish deadline is ignored.
 			timer := time.AfterFunc(3*time.Second, func() { peer.Close() })
 			defer timer.Stop()

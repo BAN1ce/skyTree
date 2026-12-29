@@ -30,13 +30,13 @@ func (f Factory) NewClient(opts ClientOptions) (Client, error) {
 		dial = dialTCP
 	}
 	return &client{
-		opts:         opts,
-		dial:         dial,
-		ids:          newPacketIDs(),
-		pending:      make(map[uint16]chan ackResult),
-		incomingQoS2: make(map[uint16]qos2InboundState),
-		messages:     make(chan Message, 256),
-		done:         make(chan struct{}),
+		opts:      opts,
+		dial:      dial,
+		ids:       newPacketIDs(),
+		pending:   make(map[uint16]pendingRequest),
+		writeGate: make(chan struct{}, 1),
+		messages:  make(chan Message, 256),
+		done:      make(chan struct{}),
 	}, nil
 }
 

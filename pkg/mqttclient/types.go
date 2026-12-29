@@ -85,6 +85,9 @@ type ClientOptions struct {
 }
 
 // ConnectOptions configures an MQTT CONNECT packet.
+// A nonzero PingInterval also sets the time allowed for a PINGRESP.
+// Inbound QoS 2 awaiting PUBREL can resume in this process with the same
+// broker address, username and client ID when the broker resumes the session.
 type ConnectOptions struct {
 	ClientID       string
 	Username       string
@@ -208,6 +211,8 @@ type Client interface {
 	Disconnect(ctx context.Context, opts DisconnectOptions) error
 	Abort(ctx context.Context) error
 	Close() error
+	// Drain Messages concurrently with requests. A full queue pauses packet
+	// reads (including ACKs) until space is available or the client closes.
 	// Messages closes when the connected client stops reading from the broker.
 	Messages() <-chan Message
 }

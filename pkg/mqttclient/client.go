@@ -15,24 +15,23 @@ import (
 
 var errClientNotConnected = errors.New("mqtt wire client is not connected")
 
-type ackResult struct {
-	packet mqtt5.Packet
-	err    error
-}
-
 type client struct {
 	opts ClientOptions
 	dial dialFunc
 	ids  *packetIDs
 
-	writeMu sync.Mutex
-	mu      sync.Mutex
-	conn    net.Conn
-	writer  *wire.Writer
-	pending map[uint16]chan ackResult
-	closed  bool
+	writeGate       chan struct{}
+	handshakeCancel context.CancelFunc
+	awaitingPing    bool
+	deliveryBlocked bool
+	pingGrace       bool
+	mu              sync.Mutex
+	conn            net.Conn
+	writer          *wire.Writer
+	pending         map[uint16]pendingRequest
+	closed          bool
 
-	incomingQoS2 map[uint16]qos2InboundState
+	session *inboundSession
 
 	closeOnce sync.Once
 	messages  chan Message
@@ -40,9 +39,21 @@ type client struct {
 }
 
 func (c *client) Connect(ctx context.Context, opts ConnectOptions) (ConnAck, error) {
-	if err := c.ensureOpen(); err != nil {
-		return ConnAck{}, err
+	c.mu.Lock()
+	if c.closed || c.conn != nil || c.handshakeCancel != nil {
+		c.mu.Unlock()
+		return ConnAck{}, fmt.Errorf("mqtt client already connecting, connected or closed")
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	c.handshakeCancel = cancel
+	c.mu.Unlock()
+	defer func() {
+		cancel()
+		c.mu.Lock()
+		c.handshakeCancel = nil
+		c.mu.Unlock()
+	}()
+
 	address, err := brokerAddress(c.opts.BrokerURL)
 	if err != nil {
 		return ConnAck{}, err
@@ -51,6 +62,9 @@ func (c *client) Connect(ctx context.Context, opts ConnectOptions) (ConnAck, err
 	if err != nil {
 		return ConnAck{}, err
 	}
+	// DialContext stops monitoring cancellation once the socket is open.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	if err := setDeadline(ctx, conn); err != nil {
 		_ = conn.Close()
 		return ConnAck{}, err
@@ -62,11 +76,17 @@ func (c *client) Connect(ctx context.Context, opts ConnectOptions) (ConnAck, err
 	connectOptions.Password = firstNonEmpty(opts.Password, c.opts.Password)
 	if err := writeControlPacket(conn, buildConnect(connectOptions)); err != nil {
 		_ = conn.Close()
+		if ctx.Err() != nil {
+			return ConnAck{}, ctx.Err()
+		}
 		return ConnAck{}, fmt.Errorf("write connect: %w", err)
 	}
 	packet, err := wire.Decode(conn, wire.DecodeOptions{})
 	if err != nil {
 		_ = conn.Close()
+		if ctx.Err() != nil {
+			return ConnAck{}, ctx.Err()
+		}
 		return ConnAck{}, fmt.Errorf("read connack: %w", err)
 	}
 	connAck, ok := packet.Content.(*mqtt5.ConnAck)
@@ -82,11 +102,14 @@ func (c *client) Connect(ctx context.Context, opts ConnectOptions) (ConnAck, err
 	_ = conn.SetDeadline(time.Time{})
 
 	c.mu.Lock()
-	if c.closed || c.conn != nil {
+	stop()
+	if err := ctx.Err(); err != nil {
 		c.mu.Unlock()
 		_ = conn.Close()
-		return ConnAck{}, fmt.Errorf("mqtt wire client is already connected")
+		return ConnAck{}, err
 	}
+	c.handshakeCancel = nil
+	c.attachSession(address, connectOptions, connAck)
 	c.conn = conn
 	reader := wire.NewReader(conn, wire.DecodeOptions{})
 	c.writer = wire.NewWriter(conn, wire.EncodeOptions{})
@@ -98,18 +121,9 @@ func (c *client) Connect(ctx context.Context, opts ConnectOptions) (ConnAck, err
 }
 
 func (c *client) Subscribe(ctx context.Context, req SubscribeRequest) (SubAck, error) {
-	packetID, err := c.ids.acquire()
-	if err != nil {
-		return SubAck{}, err
-	}
-	ch := c.registerPending(packetID)
-	if err := c.writePacket(ctx, buildSubscribe(packetID, req)); err != nil {
-		c.unregisterPending(packetID)
-		c.ids.release(packetID)
-		return SubAck{}, fmt.Errorf("subscribe: %w", err)
-	}
-	packet, err := c.waitPending(ctx, packetID, ch)
-	c.ids.release(packetID)
+	packet, err := c.exchange(ctx, mqtt5.SUBACK, func(packetID uint16) mqtt5.Packet {
+		return buildSubscribe(packetID, req)
+	})
 	if err != nil {
 		return SubAck{}, fmt.Errorf("subscribe: %w", err)
 	}
@@ -121,18 +135,9 @@ func (c *client) Subscribe(ctx context.Context, req SubscribeRequest) (SubAck, e
 }
 
 func (c *client) Unsubscribe(ctx context.Context, req UnsubscribeRequest) (UnsubAck, error) {
-	packetID, err := c.ids.acquire()
-	if err != nil {
-		return UnsubAck{}, err
-	}
-	ch := c.registerPending(packetID)
-	if err := c.writePacket(ctx, buildUnsubscribe(packetID, req)); err != nil {
-		c.unregisterPending(packetID)
-		c.ids.release(packetID)
-		return UnsubAck{}, fmt.Errorf("unsubscribe: %w", err)
-	}
-	packet, err := c.waitPending(ctx, packetID, ch)
-	c.ids.release(packetID)
+	packet, err := c.exchange(ctx, mqtt5.UNSUBACK, func(packetID uint16) mqtt5.Packet {
+		return buildUnsubscribe(packetID, req)
+	})
 	if err != nil {
 		return UnsubAck{}, fmt.Errorf("unsubscribe: %w", err)
 	}
@@ -164,18 +169,9 @@ func (c *client) publishQoS0(ctx context.Context, msg PublishMessage) (PublishAc
 }
 
 func (c *client) publishQoS1(ctx context.Context, msg PublishMessage) (PublishAck, error) {
-	packetID, err := c.ids.acquire()
-	if err != nil {
-		return PublishAck{}, err
-	}
-	defer c.ids.release(packetID)
-
-	ch := c.registerPending(packetID)
-	if err := c.writePacket(ctx, buildPublish(packetID, msg)); err != nil {
-		c.unregisterPending(packetID)
-		return PublishAck{}, fmt.Errorf("publish: %w", err)
-	}
-	packet, err := c.waitPending(ctx, packetID, ch)
+	packet, err := c.exchange(ctx, mqtt5.PUBACK, func(packetID uint16) mqtt5.Packet {
+		return buildPublish(packetID, msg)
+	})
 	if err != nil {
 		return PublishAck{}, fmt.Errorf("publish: %w", err)
 	}
@@ -187,18 +183,22 @@ func (c *client) publishQoS1(ctx context.Context, msg PublishMessage) (PublishAc
 }
 
 func (c *client) Disconnect(ctx context.Context, opts DisconnectOptions) error {
-	if !c.isConnected() {
+	if !c.connectedOrCancelHandshake() {
 		return nil
 	}
 	if err := c.writePacket(ctx, buildDisconnect(opts)); err != nil {
+		c.closeWithError(err)
 		return fmt.Errorf("disconnect: %w", err)
+	}
+	if opts.Properties.SessionExpiryInterval != nil {
+		c.setSessionExpiry(*opts.Properties.SessionExpiryInterval)
 	}
 	c.closeWithError(nil)
 	return nil
 }
 
 func (c *client) Abort(ctx context.Context) error {
-	if !c.isConnected() {
+	if !c.connectedOrCancelHandshake() {
 		return nil
 	}
 	c.closeWithError(errors.New("mqtt wire client aborted"))
@@ -249,17 +249,37 @@ func (c *client) startPingLoop(interval time.Duration) {
 }
 
 func (c *client) pingLoop(interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
 	for {
 		select {
 		case <-c.done:
 			return
-		case <-ticker.C:
-			if err := c.writePacket(context.Background(), &mqtt5.Pingreq{}); err != nil {
+		case <-timer.C:
+			c.mu.Lock()
+			// A PINGRESP may be queued behind a delivery waiting for the
+			// application. Give the reader a full interval after it resumes.
+			if c.awaitingPing && (c.deliveryBlocked || c.pingGrace) {
+				c.pingGrace = false
+				c.mu.Unlock()
+				timer.Reset(interval)
+				continue
+			}
+			missed := c.awaitingPing
+			c.awaitingPing = true
+			c.mu.Unlock()
+			if missed {
+				c.closeWithError(errors.New("mqtt PINGRESP timeout"))
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), interval)
+			err := c.writePacket(ctx, &mqtt5.Pingreq{})
+			cancel()
+			if err != nil {
 				c.closeWithError(fmt.Errorf("write pingreq: %w", err))
 				return
 			}
+			timer.Reset(interval)
 		}
 	}
 }
@@ -269,21 +289,24 @@ func (c *client) handlePacket(packet *mqtt5.ControlPacket) error {
 	case *mqtt5.Publish:
 		return c.handlePublish(p)
 	case *mqtt5.Puback:
-		c.resolvePending(p.PacketID, p)
+		return c.resolvePending(p.PacketID, p)
 	case *mqtt5.Pubrec:
-		c.resolvePending(p.PacketID, p)
+		return c.resolvePending(p.PacketID, p)
 	case *mqtt5.Pubcomp:
-		c.resolvePending(p.PacketID, p)
+		return c.resolvePending(p.PacketID, p)
 	case *mqtt5.Pubrel:
 		return c.handlePubrel(p)
 	case *mqtt5.Suback:
-		c.resolvePending(p.PacketID, p)
+		return c.resolvePending(p.PacketID, p)
 	case *mqtt5.Unsuback:
-		c.resolvePending(p.PacketID, p)
+		return c.resolvePending(p.PacketID, p)
 	case *mqtt5.Disconnect:
 		return fmt.Errorf("broker disconnected with reason code 0x%02x", p.ReasonCode)
 	case *mqtt5.Pingresp:
-		return nil
+		c.mu.Lock()
+		c.awaitingPing = false
+		c.pingGrace = false
+		c.mu.Unlock()
 	default:
 		return nil
 	}
@@ -293,10 +316,11 @@ func (c *client) handlePacket(packet *mqtt5.ControlPacket) error {
 func (c *client) handlePublish(publish *mqtt5.Publish) error {
 	switch publish.QoS {
 	case 0:
-		c.deliverPublish(publish)
-		return nil
+		return c.deliverPublish(publish)
 	case 1:
-		c.deliverPublish(publish)
+		if err := c.deliverPublish(publish); err != nil {
+			return err
+		}
 		return c.writePacket(context.Background(), &mqtt5.Puback{
 			PacketID:   publish.PacketID,
 			ReasonCode: mqtt5.PubackSuccess,
@@ -309,11 +333,29 @@ func (c *client) handlePublish(publish *mqtt5.Publish) error {
 	}
 }
 
-func (c *client) deliverPublish(publish *mqtt5.Publish) {
+func (c *client) deliverPublish(publish *mqtt5.Publish) error {
 	msg := mapPublish(publish)
 	select {
 	case c.messages <- msg:
+		return nil
 	default:
+	}
+	c.mu.Lock()
+	c.deliveryBlocked = true
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.deliveryBlocked = false
+		c.pingGrace = c.awaitingPing
+		c.mu.Unlock()
+	}()
+	select {
+	case <-c.session.retired:
+		return errClientNotConnected
+	case c.messages <- msg:
+		return nil
+	case <-c.done:
+		return errClientNotConnected
 	}
 }
 
@@ -329,17 +371,47 @@ func (c *client) writePacket(ctx context.Context, packet mqtt5.Packet) error {
 
 	cp := mqtt5.NewControlPacket(packet.PacketType())
 	cp.SetPacket(packet)
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	// Deadlines belong to the connection. Scope them to this write while
-	// holding writeMu so a queued packet cannot change an active write.
-	if deadline, ok := ctx.Deadline(); ok {
+	select {
+	case c.writeGate <- struct{}{}:
+		defer func() { <-c.writeGate }()
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.done:
+		return errClientNotConnected
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Keep deadline changes inside the gate, including cancellation cleanup.
+	deadline, timed := ctx.Deadline()
+	if timed {
 		if err := conn.SetWriteDeadline(deadline); err != nil {
 			return fmt.Errorf("set write deadline: %w", err)
 		}
+	}
+	if timed || ctx.Done() != nil {
 		defer conn.SetWriteDeadline(time.Time{})
 	}
-	_, err := writer.Write(cp)
+	if ctx.Done() != nil {
+		interrupted := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			_ = conn.SetWriteDeadline(time.Now())
+			close(interrupted)
+		})
+		defer func() {
+			if !stop() {
+				<-interrupted
+			}
+		}()
+	}
+	n, err := writer.Write(cp)
+	if err != nil && n > 0 {
+		// A partial MQTT frame cannot be followed by another packet.
+		c.closeWithError(err)
+	}
+	if err != nil && ctx.Err() != nil {
+		return errors.Join(ctx.Err(), err)
+	}
 	return err
 }
 
@@ -348,56 +420,6 @@ func writeControlPacket(conn net.Conn, packet mqtt5.Packet) error {
 	cp.SetPacket(packet)
 	_, err := wire.Write(conn, cp, wire.EncodeOptions{})
 	return err
-}
-
-func (c *client) registerPending(packetID uint16) chan ackResult {
-	ch := make(chan ackResult, 1)
-	c.mu.Lock()
-	c.pending[packetID] = ch
-	c.mu.Unlock()
-	return ch
-}
-
-func (c *client) unregisterPending(packetID uint16) {
-	c.mu.Lock()
-	delete(c.pending, packetID)
-	c.mu.Unlock()
-}
-
-func (c *client) waitPending(ctx context.Context, packetID uint16, ch <-chan ackResult) (mqtt5.Packet, error) {
-	select {
-	case result := <-ch:
-		if result.err != nil {
-			return nil, result.err
-		}
-		return result.packet, nil
-	case <-ctx.Done():
-		c.unregisterPending(packetID)
-		c.closeWithError(ctx.Err())
-		return nil, ctx.Err()
-	}
-}
-
-func (c *client) resolvePending(packetID uint16, packet mqtt5.Packet) {
-	c.mu.Lock()
-	ch := c.pending[packetID]
-	delete(c.pending, packetID)
-	c.mu.Unlock()
-	if ch == nil {
-		return
-	}
-	ch <- ackResult{packet: packet}
-}
-
-func (c *client) failPending(err error) {
-	c.mu.Lock()
-	pending := c.pending
-	c.pending = make(map[uint16]chan ackResult)
-	c.mu.Unlock()
-
-	for _, ch := range pending {
-		ch <- ackResult{err: err}
-	}
 }
 
 func (c *client) closeWithError(err error) {
@@ -418,22 +440,17 @@ func (c *client) closeWithError(err error) {
 			c.failPending(errClientNotConnected)
 		}
 		close(c.done)
+		c.detachSession()
 	})
 }
 
-func (c *client) isConnected() bool {
+func (c *client) connectedOrCancelHandshake() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return !c.closed && c.conn != nil
-}
-
-func (c *client) ensureOpen() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed {
-		return errClientNotConnected
+	if c.handshakeCancel != nil {
+		c.handshakeCancel()
 	}
-	return nil
+	return !c.closed && c.conn != nil
 }
 
 func setDeadline(ctx context.Context, conn net.Conn) error {
