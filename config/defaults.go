@@ -96,7 +96,7 @@ func DefaultClusterConfig() Cluster {
 		LocalNodeID:      1,
 		WriteTimeout:     5 * time.Second,
 		GRPC: GRPC{
-			Addr:          "0.0.0.0:53001",
+			Addr:          "127.0.0.1:53001",
 			Endpoint:      "127.0.0.1:53001",
 			AllowInsecure: false,
 			TLS:           DefaultTLSConfig(),

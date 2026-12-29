@@ -550,3 +550,32 @@ logging:
 		t.Fatal("logging.startup_report = true, want false")
 	}
 }
+
+func TestGRPCListenerDefaultsAndOverrides(t *testing.T) {
+	// Load uses LookupEnv, so setting the variable to "" would override the default.
+	t.Setenv("CLUSTER_GRPC_ADDR", "")
+	if err := os.Unsetenv("CLUSTER_GRPC_ADDR"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ path, want string }{
+		{"../etc/config.yaml", "127.0.0.1:53001"},
+		{"../etc/config.example.yaml", "127.0.0.1:53001"},
+		{"../deploy/docker/config/skytree.cluster.yaml", "0.0.0.0:8091"},
+	} {
+		cfg, err := Load(tc.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cfg.Cluster.GRPC.Addr; got != tc.want {
+			t.Errorf("%s: gRPC listener = %q, want %q", tc.path, got, tc.want)
+		}
+	}
+	t.Setenv("CLUSTER_GRPC_ADDR", "127.0.0.1:53002")
+	cfg, err := Load("../etc/config.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Cluster.GRPC.Addr != "127.0.0.1:53002" {
+		t.Errorf("gRPC listener override ignored: %q", cfg.Cluster.GRPC.Addr)
+	}
+}

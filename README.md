@@ -1,81 +1,154 @@
 # SkyTree
 
-[简体中文](README.zh-CN.md) · [Protocol coverage](docs/changes/2026-06-23-mqtt5-compliance-matrix.md) · [Changelog](CHANGELOG.md) · [MIT](LICENSE)
+[简体中文](README.zh-CN.md) · [MQTT 5 coverage](docs/changes/2026-06-23-mqtt5-compliance-matrix.md) · [Benchmarks](docs/benchmarks.md) · [Changelog](CHANGELOG.md) · [MIT](LICENSE)
 
-SkyTree is an MQTT 5 broker written in Go. Run a single node with local storage or use three brokers with Raft and ScyllaDB. Embed the broker in a Go application to supply your own authentication and topic permissions.
+SkyTree is an MQTT 5 broker written in Go. Run it on one machine with Badger, distribute sessions and delivery across a Raft cluster, or embed it in a Go service that supplies its own authentication and topic permissions.
 
-**Beta** — Test your clients and failure scenarios before deployment. Full MQTT 5 conformance and in-place upgrades from Alpha have not been verified.
+**Beta** · Full MQTT 5 conformance and in-place upgrades from Alpha remain unverified. Test upgrades on a copy of your data.
 
 ## Try offline delivery
 
-Use Go 1.27.5 or later. From the repository root, start a development broker in a fresh directory tree with ports 1883 and 9526 free.
+Use Go 1.27.5 or newer and curl 7.71 or newer. Run commands from the repository root. The [minimal configuration](etc/config.yaml) needs three free TCP ports on loopback.
+
+| Port | Service |
+| --- | --- |
+| 1883 | MQTT on localhost |
+| 9526 | HTTP readiness and metrics on 127.0.0.1 |
+| 53001 | Internal gRPC on 127.0.0.1, also started in standalone mode |
+
+Start the broker in the first terminal.
 
 ~~~sh
 go run ./cmd --config etc/config.yaml
 ~~~
 
-In another terminal in the same checkout, run the [MQTT client example](examples/roundtrip/main.go).
+In another terminal, wait for readiness and run the [MQTT client](examples/roundtrip/main.go). Look for the PASS line.
 
 ~~~sh
-curl -fsS http://127.0.0.1:9526/health/readiness
-go run ./examples/roundtrip mqtt://localhost:1883
+curl -fsS --retry 60 --retry-delay 2 --retry-all-errors --max-time 5 http://127.0.0.1:9526/health/readiness &&
+  go run ./examples/roundtrip mqtt://localhost:1883
 ~~~
-
-The subscriber requests QoS 1 and disconnects. A second client publishes while the subscriber is offline. The subscriber reconnects with Clean Start disabled and checks the session flag, topic, payload and QoS.
 
 ~~~text
 PASS: SUBACK, PUBACK, session present, matching offline QoS 1 delivery
 ~~~
 
-Stop the broker with Ctrl+C. Local data lives under `./data`. For a temporary broker on dynamically selected ports, run `make test-mqtt5-functional`.
+The subscriber requests QoS 1 with a 120-second session expiry, then disconnects. Another client publishes. The subscriber reconnects with the same client ID and Clean Start disabled. The example checks Session Present, the topic, the payload and QoS. Stop the broker with Ctrl+C. Local state and messages live under `./data`.
+
+If 53001 is busy, use this alternative startup command. For a disposable test with automatically selected ports, run `make test-mqtt5-functional`.
+
+~~~sh
+CLUSTER_GRPC_ADDR=127.0.0.1:53002 go run ./cmd --config etc/config.yaml
+~~~
+
+**Upgrading an existing configuration?** The default gRPC bind address changed from `0.0.0.0:53001` to `127.0.0.1:53001`. Explicit `cluster.grpc.addr` settings still apply and `CLUSTER_GRPC_ADDR` takes precedence. Update old wildcard bindings manually. Standalone gRPC uses plaintext by default. For cross-host clusters, configure a private listener and a peer-reachable `cluster.grpc.endpoint` per node, restrict network access and enable TLS.
 
 ## How delivery works
 
+### Single node
+
 ~~~mermaid
 flowchart LR
-  P[Publisher] --> B[MQTT broker]
-  B --> S[Sessions and subscriptions]
-  S --> Q[Delivery queue]
-  B --> M[Message payloads]
-  Q --> D[Delivery worker]
-  M --> D
-  D --> C[Subscriber]
-  C -->|Acknowledgment| D
-  D -->|Checkpoint| Q
+    P[Publisher] --> B[MQTT broker]
+    B --> R[Subscription matching]
+    R --> J[Publish plan]
+    J --> Q[Badger delivery queue]
+    B --> M[Badger payload store]
+    Q --> W[Delivery worker]
+    M --> W
+    W --> S[Subscriber]
+    S -->|PUBACK| W
+    W -->|Checkpoint| Q
+    B <--> L[Session and subscription WAL]
 ~~~
 
-| Area | Implementation |
-| --- | --- |
-| MQTT | QoS 0/1/2, retained messages, shared subscriptions, Last Will and session expiry |
-| Single node | Badger queues and payloads, local state under `broker.local_state.data_dir` |
-| Cluster | Dragonboat Raft, ScyllaDB delivery storage and gRPC notifications |
-| Operations | HTTP health probes, metrics and an optional [web console](web/console/README.md) |
+For a matching QoS 1 publish, SkyTree records the delivery targets. At startup it can replay unfinished plans with the original target IDs. A publisher's PUBACK does not confirm subscriber processing. On the receiving side, the broker checkpoints acknowledged progress. QoS 1 permits redelivery, so make application side effects idempotent.
 
-## Run a local cluster
+### Three-node example
 
-With Docker Compose and ports 1883, 9526 and 9042 free, start the [three-node stack](deploy/docker/README.md). Stop the standalone broker first.
+~~~mermaid
+flowchart TB
+    C[MQTT clients] --> H[HAProxy]
+    H --> A[Broker 1]
+    H --> B[Broker 2]
+    H --> D[Broker 3]
+    A <--> R[Dragonboat Raft groups]
+    B <--> R
+    D <--> R
+    A -->|gRPC notification| B
+    B -->|gRPC notification| D
+    A <--> S[ScyllaDB queues and payloads]
+    B <--> S
+    D <--> S
+~~~
+
+Each broker participates in Raft groups for shared state such as sessions and subscriptions. gRPC notifications prompt the connected node to read pending deliveries. A reconnect can land on a different broker. Session epochs prevent stale operations from changing a replacement session. The arrows show example notifications. With optional `storage.cassandra.inline_qos1`, eligible small, single-target QoS 1 messages can travel inside the queue task.
+
+## Run the cluster locally
+
+Stop the standalone broker first. Use [Docker Compose](deploy/docker/README.md) with ports 1883, 9526 and 9042 free and subnet `172.28.0.0/16` available. The command retries the gateway readiness probe before launching the client. An empty response or HTTP 503 can appear during startup. Wait for the PASS line. A successful probe describes the responding broker. Use `make test-distributed-smoke` on a separate, idle Docker host to test each node and restart node 3.
 
 ~~~sh
-docker compose -f deploy/docker/docker-compose.yml up -d --build
-curl -fsS http://127.0.0.1:9526/health/readiness
-go run ./examples/roundtrip mqtt://127.0.0.1:1883
+docker compose -f deploy/docker/docker-compose.yml up -d --build &&
+  curl -fsS --retry 60 --retry-delay 2 --retry-all-errors --max-time 5 http://127.0.0.1:9526/health/readiness &&
+  go run ./examples/roundtrip mqtt://127.0.0.1:1883
+~~~
+
+The [cluster profile](deploy/docker/config/skytree.cluster.yaml) uses internal gRPC port 8091, anonymous MQTT, sample console credentials and plaintext node traffic. The three brokers share **one ScyllaDB instance with replication factor 1**. Use this stack only for isolated development. Stop it without deleting named volumes.
+
+~~~sh
 docker compose -f deploy/docker/docker-compose.yml down
 ~~~
 
-Wait for readiness before running the example. The gateway fronts three brokers backed by a single ScyllaDB instance with replication factor 1. The example uses development credentials, anonymous MQTT and plaintext internal traffic. Keep it on an isolated machine.
+## MQTT 5 support
 
-## Configure and extend
+| Area | Status | Scope |
+| --- | --- | --- |
+| CONNECT and sessions | Supported | Clean Start, expiry, session resumption and Last Will |
+| Publishing | Supported | QoS 0/1/2, retained messages and message expiry |
+| Subscriptions | Supported | Wildcards, shared subscriptions and subscription identifiers |
+| Enhanced AUTH | Partial | Protocol handling is available. The deployment supplies the authentication provider and policy. |
 
-Start with [the minimal config](etc/config.yaml). See [annotated fields](etc/config.example.yaml) and the [cluster profile](deploy/docker/config/skytree.cluster.yaml). Protect the management listener and configure TLS before allowing remote access.
+See the [protocol matrix](docs/changes/2026-06-23-mqtt5-compliance-matrix.md) for tests and limitations. The project makes no MQTT 3.x compatibility claim.
 
-Use [pkg/skytree](pkg/skytree/app.go) with implementations of [the provider interfaces](pkg/extension). The application supplies the topic ACL policy.
+## Embed in Go
+
+Stop any running example first. Save this complete program as `embed_demo.go` in the checkout root and run `go run embed_demo.go`. Repeat the offline delivery check in another terminal.
 
 ~~~go
-app := skytree.NewApp().WithConfigFile("etc/config.yaml").
-    WithAuthProvider(auth).WithACLProvider(acl)
-return app.Run(ctx)
+package main
+
+import (
+    "context"
+    "log"
+
+    "github.com/BAN1ce/skyTree/pkg/skytree"
+)
+
+func main() {
+    app := skytree.NewApp().WithConfigFile("etc/config.yaml")
+    if err := app.Run(context.Background()); err != nil {
+        log.Fatal(err)
+    }
+}
 ~~~
 
-## Development
+The example uses the local development configuration. To supply your own policies, call `WithAuthProvider` and `WithACLProvider` on [the builder](pkg/skytree/app.go) before `Run`. Implement [these interfaces](pkg/extension/provider.go) for CONNECT authentication and topic authorization. See [configuration fields](etc/config.example.yaml) and the [web console](web/console/README.md).
 
-Run `make ci` for config checks, lint, vulnerability scanning, unit and race tests, WAL fault tests and MQTT checks. See [testing](docs/07-testing.md), [benchmark results](docs/benchmarks.md), [contributing](CONTRIBUTING.md) and [private vulnerability reporting](SECURITY.md).
+## Standalone performance
+
+[Historical measurements](docs/benchmarks.md) · One 2 vCPU, 4 GiB broker and a separate load generator of the same size. Each MQTT 5 client sent a 256-byte QoS 1 message to its own subscription at a target of one per second, without TLS.
+
+| Clients | Sent | PUBACK | Unique deliveries | End-to-end p99 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 120,000 | 120,000 | 120,000 | 56.10 ms |
+| 10,000 · A | 129,727 | 129,727 | 129,727 | 14.31 s |
+| 10,000 · B | 130,540 | 130,540 | 130,540 | 14.95 s |
+
+At 10,000 connections the two 125-second send windows averaged 1,038 and 1,044 publishes/s, below the 10,000/s target. Delivery totals include drain time. These results apply to the tested standalone setup.
+
+## Roadmap and development
+
+Planned validation includes broader client interoperability, Raft leader loss during delivery, long-running workloads and Alpha upgrade rehearsals. These are open test goals.
+
+Run `make ci` for configuration checks, lint, vulnerability scanning, unit and race tests, WAL fault tests and MQTT checks. See [testing](docs/07-testing.md), [contributing](CONTRIBUTING.md) and [private security reports](SECURITY.md).

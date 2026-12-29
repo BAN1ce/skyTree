@@ -143,9 +143,9 @@ cluster:
   
   # gRPC 配置
   grpc:
-    addr: "0.0.0.0:53001"       # gRPC 监听地址
+    addr: "127.0.0.1:53001"     # 单机仅监听回环地址，跨主机部署请显式配置内网地址
     endpoint: "127.0.0.1:53001" # gRPC 端点
-    allow_insecure: false       # 默认关闭明文；仅开发环境可显式设 true
+    allow_insecure: false       # 集群关闭 TLS 时需显式允许明文；单机默认允许本地明文
     tls:
       enabled: false            # 是否启用 gRPC TLS
       cert_file: ""             # 服务端证书（PEM）

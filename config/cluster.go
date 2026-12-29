@@ -15,7 +15,7 @@ type Cluster struct {
 }
 
 type GRPC struct {
-	Addr     string `yaml:"addr" env:"CLUSTER_GRPC_ADDR" env-default:"0.0.0.0:53001"`
+	Addr     string `yaml:"addr" env:"CLUSTER_GRPC_ADDR" env-default:"127.0.0.1:53001"`
 	Endpoint string `yaml:"endpoint" env:"CLUSTER_GRPC_ENDPOINT" env-default:"127.0.0.1:53001"`
 
 	// AllowInsecure permits plaintext intra-cluster gRPC traffic when TLS is disabled.
